@@ -7,6 +7,7 @@
 //! Unlike Quinn, packets are sent without ECN marks. The benchmark server does
 //! not report ECN, so Quinn stops marking after the handshake as well.
 
+use crate::buffer_ring::BufferRing;
 use crate::engine::Engine;
 use crate::{Shared, socket, tls};
 use bytes::Bytes;
@@ -31,15 +32,13 @@ const MAX_WAIT: Duration = Duration::from_secs(1);
 /// taken, the engine keeps the rest: that is the backpressure.
 const SENDS: usize = 1024;
 
-/// `user_data` of buffer returns. Receives carry their socket index and sends
-/// their slot plus `SEND`.
-const PROVIDE: u64 = u64::MAX;
+/// `user_data` of receives is their socket index, of sends `SEND` + slot.
 const SEND: u64 = 1 << 32;
 
 struct Worker {
     // Declared first: the ring must close before the memory it writes to goes.
     ring: IoUring,
-    slab: Vec<u8>,
+    buffers: BufferRing,
     /// Contents of packets in flight; the kernel reads them until completion.
     sending: Vec<Bytes>,
     free_sends: Vec<usize>,
@@ -77,16 +76,18 @@ impl Worker {
             .setup_cqsize(CQ_ENTRIES)
             .build(SQ_ENTRIES)
             .expect("io_uring is not available");
+        // SAFETY: `ring` is the first field, so it is dropped first.
+        let buffers = unsafe { BufferRing::register(&ring, GROUP, BUFFERS, BUFFER_SIZE) }
+            .expect("provided buffer rings need Linux 5.19");
         let mut this = Self {
             ring,
-            slab: vec![0; BUFFERS as usize * BUFFER_SIZE],
+            buffers,
             sending: vec![Bytes::new(); SENDS],
             free_sends: (0..SENDS).collect(),
             engine: Engine::new(shared, config, clients, sockets.len()),
             sockets,
             completions: Vec::new(),
         };
-        this.provide(0, BUFFERS);
         for socket in 0..this.sockets.len() {
             this.receive(socket);
         }
@@ -116,14 +117,11 @@ impl Worker {
         for cqe in completions.drain(..) {
             self.complete(now, cqe);
         }
+        self.buffers.publish();
         self.completions = completions;
     }
 
     fn complete(&mut self, now: Instant, cqe: cqueue::Entry) {
-        if cqe.user_data() == PROVIDE {
-            // Only failures are reported, and nothing can work without buffers.
-            panic!("cannot provide buffers: error {}", -cqe.result());
-        }
         if cqe.user_data() & SEND != 0 {
             // A packet that could not be sent is lost: QUIC's business.
             let slot = (cqe.user_data() - SEND) as usize;
@@ -132,29 +130,15 @@ impl Worker {
             return;
         }
         if let Some(id) = cqueue::buffer_select(cqe.flags()) {
-            let start = id as usize * BUFFER_SIZE;
             let len = cqe.result().max(0) as usize;
-            // The kernel handed this buffer over and does not touch it again
-            // until `provide`.
-            self.engine
-                .on_packet(now, &self.slab[start..start + len.min(BUFFER_SIZE)]);
-            self.provide(id, 1);
+            self.engine.on_packet(now, self.buffers.get(id, len));
+            self.buffers.put(id);
         }
         // The receive also ends on errors: out of buffers, or an ICMP error
         // because the server is not up. Both are temporary.
         if !cqueue::more(cqe.flags()) {
             self.receive(cqe.user_data() as usize);
         }
-    }
-
-    /// Give `count` buffers starting at `first` to the kernel.
-    fn provide(&mut self, first: u16, count: u16) {
-        let addr = self.slab[first as usize * BUFFER_SIZE..].as_mut_ptr();
-        let sqe = opcode::ProvideBuffers::new(addr, BUFFER_SIZE as i32, count, GROUP, first)
-            .build()
-            .flags(squeue::Flags::SKIP_SUCCESS)
-            .user_data(PROVIDE);
-        self.push(sqe);
     }
 
     fn send(&mut self, slot: usize, socket: usize, packet: Bytes) {
@@ -172,9 +156,8 @@ impl Worker {
     }
 
     fn push(&mut self, sqe: squeue::Entry) {
-        // SAFETY: entries refer to `slab` and `sockets`, which live as long as
-        // the ring and never move, or to a packet that `sending` keeps alive
-        // until its completion.
+        // SAFETY: entries refer to `sockets`, which live as long as the ring,
+        // or to a packet that `sending` keeps alive until its completion.
         while unsafe { self.ring.submission().push(&sqe) }.is_err() {
             self.ring.submit().expect("io_uring submission failed");
         }

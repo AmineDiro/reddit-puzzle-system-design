@@ -3,6 +3,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+mod buffer_ring;
 #[cfg(any(target_os = "linux", test))]
 mod engine;
 mod metrics;
