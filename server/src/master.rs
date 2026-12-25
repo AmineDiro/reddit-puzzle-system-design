@@ -1,5 +1,5 @@
 use crate::canvas::Canvas;
-use crate::const_settings::{BROADCAST_INTERVAL_MS, MASTER_BATCH_DRAIN};
+use crate::const_settings::MASTER_BATCH_DRAIN;
 use crate::spsc::SpscRingBuffer;
 use crate::stats::MasterStats;
 use crate::updates::{Publisher, UpdateLog};
@@ -85,6 +85,7 @@ pub struct MasterCore {
     workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
     pub canvas: Canvas,
     publisher: Publisher,
+    broadcast_interval_ms: u64,
     stats: Arc<MasterStats>,
 }
 
@@ -94,12 +95,14 @@ impl MasterCore {
         canvas: Canvas,
         updates: Arc<UpdateLog>,
         encoding: Encoding,
+        broadcast_interval_ms: u64,
         stats: Arc<MasterStats>,
     ) -> Self {
         Self {
             workers,
             canvas,
-            publisher: Publisher::new(updates, encoding),
+            publisher: Publisher::new(updates, encoding, broadcast_interval_ms),
+            broadcast_interval_ms,
             stats,
         }
     }
@@ -111,7 +114,7 @@ impl MasterCore {
         }
         // Use AtomicTime for high-performance timing without syscall overhead
         let mut last_broadcast_time = crate::time::CLOCK.now_ms();
-        let broadcast_threshold_ms = BROADCAST_INTERVAL_MS;
+        let broadcast_threshold_ms = self.broadcast_interval_ms;
 
         loop {
             for worker_queue in &self.workers {

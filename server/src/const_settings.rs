@@ -77,14 +77,15 @@ const EST_INCOMING_BUF_USAGE: usize =
 ///   AEAD tag take up to 45 bytes with the longest connection id.
 pub const BROADCAST_CHUNK_SIZE: usize = 1150;
 
-/// How often the master publishes what changed (milliseconds).
+/// How often the master publishes what changed, unless the command line says
+/// otherwise (milliseconds).
 pub const BROADCAST_INTERVAL_MS: u64 = 100;
 
-/// Quiet publications after which clients get a heartbeat with the number of
-/// the next delta, so that they notice if the last one was lost: once after
-/// 1 second, then every 5 seconds (in units of `BROADCAST_INTERVAL_MS`).
-pub const FIRST_HEARTBEAT: u64 = 10;
-pub const HEARTBEAT_INTERVAL: u64 = 50;
+/// When nothing changes, clients get a heartbeat with the number of the next
+/// delta, so that they notice if the last one was lost: once after the first
+/// time, then regularly (milliseconds).
+pub const FIRST_HEARTBEAT_MS: u64 = 1_000;
+pub const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 
 // ---------------------------------------------------------------------------
 // Cooldown Bitset  (derived from MAX_CONNECTIONS_PER_WORKER)

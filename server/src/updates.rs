@@ -4,7 +4,7 @@
 //! and only copy its datagrams into the queues of their connections.
 
 use crate::canvas::Canvas;
-use crate::const_settings::{CANVAS_SIZE, FIRST_HEARTBEAT, HEARTBEAT_INTERVAL};
+use crate::const_settings::{CANVAS_SIZE, FIRST_HEARTBEAT_MS, HEARTBEAT_INTERVAL_MS};
 use crate::delta::Deltas;
 use crate::master::rle_compress;
 use protocol::Encoding;
@@ -74,18 +74,22 @@ pub struct Publisher {
     next_sequence: u32,
     /// Publications since something changed.
     quiet: u64,
+    /// Quiet publications before a heartbeat: the first, then every so many.
+    heartbeats: [u64; 2],
     /// Room for the worst case, two bytes per pixel.
     runs: Box<[u8]>,
 }
 
 impl Publisher {
-    pub fn new(log: Arc<UpdateLog>, encoding: Encoding) -> Self {
+    pub fn new(log: Arc<UpdateLog>, encoding: Encoding, interval_ms: u64) -> Self {
         Self {
             log,
             encoding,
             version: 0,
             next_sequence: 0,
             quiet: 0,
+            heartbeats: [FIRST_HEARTBEAT_MS, HEARTBEAT_INTERVAL_MS]
+                .map(|ms| ms.div_ceil(interval_ms)),
             runs: vec![0; CANVAS_SIZE * 2].into_boxed_slice(),
         }
     }
@@ -99,8 +103,8 @@ impl Publisher {
             deltas.encode(self.encoding, self.next_sequence, canvas.take_changes());
         let next = self.next_sequence;
         self.quiet = if deltas.is_empty() { self.quiet + 1 } else { 0 };
-        let heartbeat = self.quiet == FIRST_HEARTBEAT
-            || (self.quiet > 0 && self.quiet.is_multiple_of(HEARTBEAT_INTERVAL));
+        let [first, every] = self.heartbeats;
+        let heartbeat = self.quiet == first || (self.quiet > 0 && self.quiet.is_multiple_of(every));
 
         // Read before the canvas is encoded: whoever asks later gets the next.
         let wanted = self.log.snapshot_wanted.swap(false, Ordering::AcqRel);
@@ -130,7 +134,7 @@ mod tests {
 
     fn setup() -> (Canvas, Arc<UpdateLog>, Publisher) {
         let log = Arc::new(UpdateLog::default());
-        let publisher = Publisher::new(log.clone(), Encoding::Compact);
+        let publisher = Publisher::new(log.clone(), Encoding::Compact, 100);
         (Canvas::new(), log, publisher)
     }
 
@@ -202,9 +206,9 @@ mod tests {
         }
         let updates = since(&log, 1);
         let beats: Vec<_> = updates.iter().filter(|u| u.heartbeat.is_some()).collect();
-        assert_eq!(beats[0].version, 1 + FIRST_HEARTBEAT);
+        assert_eq!(beats[0].version, 1 + 10);
         assert_eq!(beats[0].heartbeat, Some(protocol::heartbeat(1)));
-        assert_eq!(beats[1].version, 1 + HEARTBEAT_INTERVAL);
+        assert_eq!(beats[1].version, 1 + 50);
     }
 
     #[test]

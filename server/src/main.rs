@@ -115,6 +115,7 @@ fn main() {
         canvas,
         updates,
         config.encoding,
+        config.broadcast_interval_ms,
         master_stats.clone(),
     );
 

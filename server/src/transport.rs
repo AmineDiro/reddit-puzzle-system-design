@@ -336,7 +336,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(1);
         let mut server = server();
         let log = Arc::new(UpdateLog::default());
-        let mut publisher = Publisher::new(log.clone(), Encoding::Compact);
+        let mut publisher = Publisher::new(log.clone(), Encoding::Compact, 100);
         let mut canvas = Canvas::new();
         for _ in 0..60_000 {
             let (x, y) = (rng.gen_range(0..1000), rng.gen_range(0..1000));
