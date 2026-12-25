@@ -11,6 +11,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -23,6 +24,7 @@ ARTIFACTS = "canvas-bench-artifacts"
 CACHE = "canvas-bench-cache"
 SECCOMP = ROOT / "docker" / "seccomp-io-uring.json"
 RESULTS = ROOT / "bench_results"
+SOURCE_DIRS = ["server", "client", "protocol"]
 
 # Same flags as ansible/roles/build.
 RUSTFLAGS = "-C target-cpu=native"
@@ -47,10 +49,31 @@ def native_platform():
 
 
 def resolve(revision):
-    """Full commit id. WORKTREE snapshots tracked changes without touching them."""
+    """Full commit id. WORKTREE means the uncommitted sources as they are now."""
     if revision == "WORKTREE":
-        return sh("git", "-C", str(ROOT), "stash", "create") or resolve("HEAD")
+        return snapshot_worktree()
     return sh("git", "-C", str(ROOT), "rev-parse", "--verify", f"{revision}^{{commit}}")
+
+
+def snapshot_worktree():
+    """Commit object for the current sources, new files included.
+
+    Uses a throwaway index, so the real index, branch and files stay as they
+    are. Dates are fixed so that identical sources give an identical id.
+    """
+    git = ["git", "-C", str(ROOT)]
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {
+            **os.environ,
+            "GIT_INDEX_FILE": f"{tmp}/index",
+            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+        }
+        sh(*git, "read-tree", "HEAD", env=env)
+        sh(*git, "add", "-u", env=env)
+        sh(*git, "add", *[d for d in SOURCE_DIRS if (ROOT / d).is_dir()], env=env)
+        tree = sh(*git, "write-tree", env=env)
+        return sh(*git, "commit-tree", tree, "-p", "HEAD", "-m", "uncommitted changes", env=env)
 
 
 def describe(commit):

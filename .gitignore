@@ -4,3 +4,4 @@
 
 test_results/*
 bench_results/*
+__pycache__/
