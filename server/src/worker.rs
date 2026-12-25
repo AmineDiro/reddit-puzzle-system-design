@@ -282,9 +282,9 @@ impl WorkerCore {
     }
 
     #[cfg(target_os = "linux")]
-    fn handle_tick(&mut self, last_tick: &mut Instant) {
+    fn handle_tick(&mut self, now: Instant, last_tick: &mut Instant) {
         // A stalled worker may have missed several ticks: catch up on all.
-        let seconds = last_tick.elapsed().as_secs();
+        let seconds = (now - *last_tick).as_secs();
         if seconds > 0 {
             self.gate.advance(seconds);
             *last_tick += Duration::from_secs(seconds);
@@ -478,8 +478,7 @@ impl WorkerCore {
     }
 
     #[cfg(target_os = "linux")]
-    fn maintain_connections(&mut self, last_check: &mut Instant) {
-        let now = Instant::now();
+    fn maintain_connections(&mut self, now: Instant, last_check: &mut Instant) {
         if now - *last_check >= TIMER_CHECK_INTERVAL {
             self.transport.connections.run_timers(now);
             self.stats
@@ -551,9 +550,10 @@ impl WorkerCore {
 
         loop {
             submit_and_wait(&ring);
+            let now = Instant::now();
 
             // NOTE: handle evicting users from cooldown and cleans up current cooldown array
-            self.handle_tick(&mut last_tick);
+            self.handle_tick(now, &mut last_tick);
             self.handle_broadcast(&mut ring, fd_types);
 
             // Every completion owns a receive buffer or a TX slot: dropping one
@@ -571,7 +571,7 @@ impl WorkerCore {
             // new connections accepted (but not yet established) will not receive the broadcast.
             // We accept them in process_pending_cqes and send ACK from server here
             self.flush_outgoing(&mut ring, fd_types);
-            self.maintain_connections(&mut last_check);
+            self.maintain_connections(now, &mut last_check);
         }
     }
 }
