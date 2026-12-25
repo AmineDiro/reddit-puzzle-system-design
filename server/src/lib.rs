@@ -9,7 +9,6 @@ pub mod paint;
 pub mod snapshot;
 pub mod spsc;
 pub mod stats;
-pub mod time;
 pub mod timing_wheel;
 pub mod transport;
 pub mod updates;

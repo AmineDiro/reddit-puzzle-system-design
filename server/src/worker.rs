@@ -1,8 +1,8 @@
 use crate::config::Config;
 use crate::const_settings::{
-    CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS,
-    IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE,
-    TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY, WORKER_MAX_WAIT_MS,
+    DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN,
+    PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP,
+    TIMER_CHECK_INTERVAL, TX_CAPACITY, WORKER_MAX_WAIT_MS,
 };
 use crate::master::PixelWrite;
 use crate::paint::{Outcome, PaintGate};
@@ -16,7 +16,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct TxItem {
     pub buf: [u8; DGRAM_MAX_SEND_SIZE],
@@ -282,13 +282,12 @@ impl WorkerCore {
     }
 
     #[cfg(target_os = "linux")]
-    fn handle_tick(&mut self, last_tick_sec: &mut u64) {
-        let now_sec = crate::time::CLOCK.now_sec();
-
-        if now_sec > *last_tick_sec {
-            // A stalled worker may have missed several ticks: catch up on all.
-            self.gate.advance(now_sec - *last_tick_sec);
-            *last_tick_sec = now_sec;
+    fn handle_tick(&mut self, last_tick: &mut Instant) {
+        // A stalled worker may have missed several ticks: catch up on all.
+        let seconds = last_tick.elapsed().as_secs();
+        if seconds > 0 {
+            self.gate.advance(seconds);
+            *last_tick += Duration::from_secs(seconds);
         }
     }
 
@@ -458,12 +457,10 @@ impl WorkerCore {
     }
 
     #[cfg(target_os = "linux")]
-    fn maintain_connections(&mut self, last_timeout_ms: &mut u128) {
-        let now_ms = crate::time::CLOCK.now_ms() as u128;
-
-        // Throttle to every CONN_TIMEOUT_THROTTLE_MS to save massive CPU overhead on 40k+ connections
-        if now_ms - *last_timeout_ms >= CONN_TIMEOUT_THROTTLE_MS {
-            self.transport.connections.run_timers(Instant::now());
+    fn maintain_connections(&mut self, last_check: &mut Instant) {
+        let now = Instant::now();
+        if now - *last_check >= TIMER_CHECK_INTERVAL {
+            self.transport.connections.run_timers(now);
             self.stats
                 .connections
                 .set(self.transport.connections.len() as u64);
@@ -474,7 +471,7 @@ impl WorkerCore {
                 .refused_packets
                 .set(self.transport.refused_packets);
 
-            *last_timeout_ms = now_ms;
+            *last_check = now;
         }
     }
 
@@ -524,8 +521,8 @@ impl WorkerCore {
         self.start_receiving(&mut ring, fd_types);
         ring.submit().unwrap();
 
-        let mut last_tick_sec = crate::time::CLOCK.now_sec();
-        let mut last_timeout_ms = crate::time::CLOCK.now_ms() as u128;
+        let mut last_tick = Instant::now();
+        let mut last_check = last_tick;
 
         // Allocate once outside the loop — avoids a ~1 MB stack frame (Box::new
         // builds the array on the stack before moving it to the heap) every tick.
@@ -535,7 +532,7 @@ impl WorkerCore {
             submit_and_wait(&ring);
 
             // NOTE: handle evicting users from cooldown and cleans up current cooldown array
-            self.handle_tick(&mut last_tick_sec);
+            self.handle_tick(&mut last_tick);
             self.handle_broadcast();
 
             // Every completion owns a receive buffer or a TX slot: dropping one
@@ -558,7 +555,7 @@ impl WorkerCore {
                 ring.submission().sync(); // Wake up kernel if SQEs pending
             }
 
-            self.maintain_connections(&mut last_timeout_ms);
+            self.maintain_connections(&mut last_check);
         }
     }
 }
@@ -598,7 +595,6 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn waiting_without_io_is_bounded() {

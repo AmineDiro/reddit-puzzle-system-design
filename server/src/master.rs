@@ -3,6 +3,7 @@ use crate::const_settings::MASTER_BATCH_DRAIN;
 use crate::spsc::SpscRingBuffer;
 use crate::updates::{Publisher, UpdateLog};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub struct PixelWrite {
@@ -83,7 +84,7 @@ pub struct MasterCore {
     workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
     pub canvas: Canvas,
     publisher: Publisher,
-    broadcast_interval_ms: u64,
+    broadcast_interval: Duration,
 }
 
 impl MasterCore {
@@ -97,7 +98,7 @@ impl MasterCore {
             workers,
             canvas,
             publisher: Publisher::new(updates, broadcast_interval_ms),
-            broadcast_interval_ms,
+            broadcast_interval: Duration::from_millis(broadcast_interval_ms),
         }
     }
 
@@ -106,9 +107,7 @@ impl MasterCore {
         if core_affinity::set_for_current(core_affinity::CoreId { id: core_id }) {
             // Successfully pinned
         }
-        // Use AtomicTime for high-performance timing without syscall overhead
-        let mut last_broadcast_time = crate::time::CLOCK.now_ms();
-        let broadcast_threshold_ms = self.broadcast_interval_ms;
+        let mut last_broadcast = Instant::now();
 
         loop {
             for worker_queue in &self.workers {
@@ -123,10 +122,10 @@ impl MasterCore {
                 }
             }
 
-            let now = crate::time::CLOCK.now_ms();
-            if now.wrapping_sub(last_broadcast_time) >= broadcast_threshold_ms {
+            let now = Instant::now();
+            if now - last_broadcast >= self.broadcast_interval {
                 self.publisher.publish(&mut self.canvas);
-                last_broadcast_time = now;
+                last_broadcast = now;
             }
 
             std::hint::spin_loop();

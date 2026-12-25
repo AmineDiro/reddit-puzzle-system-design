@@ -11,6 +11,8 @@
 // │  4. Everything else adapts. Check MEMORY BUDGET at the bottom.             │
 // └─────────────────────────────────────────────────────────────────────────────┘
 
+use std::time::Duration;
+
 // ---------------------------------------------------------------------------
 // Network & Transport  (BASE)
 // ---------------------------------------------------------------------------
@@ -44,26 +46,6 @@ pub const SOCKET_SEND_BUF_SIZE: usize = 32 * 1024 * 1024; // 32 MB
 ///
 /// Must be a multiple of 64 so the cooldown bitset packs evenly into u64s.
 pub const MAX_CONNECTIONS_PER_WORKER: usize = 65_536;
-
-// ---------------------------------------------------------------------------
-// Application-Layer Data Sizes  (used to derive heuristics below)
-// ---------------------------------------------------------------------------
-
-/// Size of individual pixel wire format: x(u16) + y(u16) + color(u8) = 5 bytes.
-pub const PIXEL_DATAGRAM_SIZE: usize = 5;
-
-/// Estimated QUIC overhead per packet (short header + DATAGRAM frame + AEAD tag).
-///   1 (form byte) + 8 (conn ID) + 4 (pkt num) + 3 (frame hdr) + 16 (AEAD) ≈ 32
-///   Rounded up to 40 for safety margin.
-#[allow(dead_code)]
-const EST_QUIC_OVERHEAD: usize = 40;
-
-/// Estimated total incoming packet size in an io_uring provided buffer.
-/// = recvmsg_out(16) + sockaddr_in(16) + cmsg(MSG_CONTROL_LEN) + QUIC payload.
-/// QUIC payload for a pixel datagram ≈ EST_QUIC_OVERHEAD + PIXEL_DATAGRAM_SIZE.
-#[allow(dead_code)]
-const EST_INCOMING_BUF_USAGE: usize =
-    16 + 16 + MSG_CONTROL_LEN + EST_QUIC_OVERHEAD + PIXEL_DATAGRAM_SIZE; // ~141 bytes
 
 // ---------------------------------------------------------------------------
 // Broadcasting
@@ -250,9 +232,8 @@ pub const QUIC_DGRAM_QUEUE_LEN: usize = 128;
 // Connection Maintenance
 // ---------------------------------------------------------------------------
 
-/// Minimum interval (ms) between connection timeout sweeps to avoid
-/// excessive CPU overhead on large connection counts.
-pub const CONN_TIMEOUT_THROTTLE_MS: u128 = 20;
+/// How often a worker looks for expired connection timers.
+pub const TIMER_CHECK_INTERVAL: Duration = Duration::from_millis(20);
 
 // =============================================================================
 // MEMORY BUDGET PER WORKER  (compile-time computed, for documentation)

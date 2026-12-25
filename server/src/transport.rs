@@ -92,8 +92,6 @@ impl TransportState {
         // No answer: that is the cheapest, and the client gives up by itself.
         if self.connections.is_full() {
             self.refused_packets += 1;
-            #[cfg(feature = "debug-logs")]
-            println!("Worker at capacity, rejecting connection from {:?}", peer);
             return None;
         }
         let mut scid = [0; quiche::MAX_CONN_ID_LEN];
@@ -138,8 +136,6 @@ impl TransportState {
                 session.missing = Some(first);
             } else {
                 *malformed += 1;
-                #[cfg(feature = "debug-logs")]
-                println!("Received a malformed datagram of {} bytes", len);
             }
         }
     }
@@ -230,8 +226,6 @@ impl TransportState {
         if scratch.is_empty() {
             None
         } else {
-            #[cfg(feature = "debug-logs")]
-            println!("Received {} pixels from {:?}", scratch.len(), peer);
             Some((user_id, scratch))
         }
     }

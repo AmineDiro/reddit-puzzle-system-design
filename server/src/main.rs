@@ -4,7 +4,6 @@ use server::const_settings::{SERVER_PORT, print_mem_footprint};
 use server::master::{MasterCore, PixelWrite};
 use server::spsc::SpscRingBuffer;
 use server::stats::{self, WorkerStats};
-use server::time::CLOCK;
 use server::updates::UpdateLog;
 use server::worker::WorkerCore;
 use std::sync::Arc;
@@ -91,7 +90,6 @@ fn main() {
 
     let mut worker_stats = Vec::with_capacity(worker_cores.len());
 
-    CLOCK.init();
     let updates = Arc::new(UpdateLog::default());
 
     // Initialize Workers
