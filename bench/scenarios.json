@@ -1,0 +1,66 @@
+{
+  "profiles": {
+    "local": {
+      "comment": "OrbStack VM: server and load generator on disjoint CPUs. A 20 s cooldown lets 10k clients offer the 500 px/s that 150k clients offer on 300 s.",
+      "clients": 10000,
+      "processes": 2,
+      "endpoints": 64,
+      "server_workers": 2,
+      "server_cpus": "0-2",
+      "client_cpus": "3-5",
+      "cooldown_secs": 20,
+      "ramp_secs": 10,
+      "warmup_secs": 15,
+      "measure_secs": 30
+    },
+    "remote": {
+      "comment": "Bare metal. Needs a 10 Gbit/s path: 500 px/s to 150k clients is over 3 Gbit/s.",
+      "clients": 150000,
+      "processes": 16,
+      "endpoints": 64,
+      "server_workers": 5,
+      "cooldown_secs": 300,
+      "ramp_secs": 120,
+      "warmup_secs": 330,
+      "measure_secs": 900
+    }
+  },
+  "scenarios": {
+    "legacy": {
+      "comment": "The original load: one pixel, one color. Deltas are empty after the first write.",
+      "client_args": "--pixels fixed --timing interval --min-pixel-wait 1000 --max-pixel-wait 10000"
+    },
+    "idle": {
+      "comment": "Established connections, nobody paints.",
+      "client_args": "--timing idle --reconnect"
+    },
+    "realistic": {
+      "comment": "Every client paints a random pixel once per cooldown, phases spread evenly. RX-heavy: each accepted paint is broadcast to everyone.",
+      "client_args": "--pixels uniform --timing cooldown --cooldown-ms {cooldown_ms} --reconnect"
+    },
+    "tx": {
+      "comment": "TX-heavy: 40 ms per client, as in docker-compose.mac.yml. The server rejects nearly all of it on cooldown.",
+      "clients": 1000,
+      "cooldown_secs": 300,
+      "client_args": "--pixels uniform --timing interval --min-pixel-wait 40 --max-pixel-wait 40 --reconnect"
+    },
+    "hotspot": {
+      "comment": "Like realistic, but every write lands in a 16x16 square.",
+      "client_args": "--pixels hotspot --hotspot-size 16 --timing cooldown --cooldown-ms {cooldown_ms} --reconnect"
+    },
+    "burst": {
+      "comment": "All clients paint at the same instant once per cooldown.",
+      "client_args": "--pixels uniform --timing burst --burst-period-ms {burst_ms} --reconnect"
+    },
+    "ramp": {
+      "comment": "Connection establishment: everybody connects at once.",
+      "ramp_secs": 0,
+      "warmup_secs": 0,
+      "client_args": "--timing idle --reconnect"
+    },
+    "churn": {
+      "comment": "Realistic painting while connections live 10 s on average.",
+      "client_args": "--pixels uniform --timing cooldown --cooldown-ms {cooldown_ms} --reconnect --churn-lifetime-ms 10000"
+    }
+  }
+}

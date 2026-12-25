@@ -1,0 +1,66 @@
+# Local benchmark stack, driven by bench/harness.py.
+#
+# Server and load generator run in the same Linux VM on disjoint CPU sets and
+# talk over a private bridge. The only extra permission is a seccomp profile
+# that adds the three io_uring syscalls to Docker's default one.
+name: canvas-bench
+
+x-common: &common
+  image: ${BENCH_IMAGE}
+  platform: ${BENCH_PLATFORM}
+  init: true
+  stop_grace_period: 2s
+  ulimits:
+    nofile: 1048576
+    memlock: -1
+
+services:
+  server:
+    <<: *common
+    cpuset: ${SERVER_CPUS}
+    working_dir: /tmp
+    security_opt:
+      - seccomp=${SECCOMP_PROFILE}
+    volumes:
+      - artifacts:/artifacts:ro
+      - ${RUN_DIR}:/results
+    command: ["sh", "-c", "exec /artifacts/${SERVER_COMMIT}/server --workers ${WORKERS} --stats-dir /results ${SERVER_ARGS} > /results/server.log 2>&1"]
+    networks:
+      bench:
+        ipv4_address: 10.77.0.10
+
+  # Shares the server's namespaces to see its threads and its network counters,
+  # but runs on the load generator's CPUs.
+  monitor:
+    <<: *common
+    cpuset: ${CLIENT_CPUS}
+    pid: service:server
+    network_mode: service:server
+    init: false
+    volumes:
+      - ${BENCH_DIR}:/bench:ro
+      - ${RUN_DIR}:/results
+    command: ["python3", "/bench/sampler.py", "--process", "server", "--out", "/results/server_system.jsonl"]
+
+  loadgen:
+    <<: *common
+    cpuset: ${CLIENT_CPUS}
+    volumes:
+      - artifacts:/artifacts:ro
+      - ${BENCH_DIR}:/bench:ro
+      - ${RUN_DIR}:/results
+    command: ["sh", "/bench/loadgen.sh", "/artifacts/${CLIENT_COMMIT}/client", "10.77.0.10:4433", "/results", "${PROCESSES}", "loadgen", "${CLIENT_ARGS}"]
+    networks:
+      bench:
+
+networks:
+  bench:
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24
+
+# Binaries per commit, filled by the harness before any measurement.
+volumes:
+  artifacts:
+    external: true
+    name: ${BIN_VOLUME}
