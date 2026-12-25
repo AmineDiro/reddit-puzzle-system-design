@@ -150,15 +150,26 @@ def measure(server, client, config, slot, seed, inventory):
     return record
 
 
+def valid_values(records, metric):
+    values = [r["metrics"].get(metric) for r in records if not r["problems"]]
+    return [v for v in values if v is not None]
+
+
 def report(commits, records, metrics):
     """One table per metric; each commit is compared with the one above it."""
+    if len(commits) == 1:
+        lines = ["| Metric | Median | Range |", "|---|---:|---:|"]
+        for metric, title, _ in metrics:
+            values = valid_values(records[commits[0]], metric)
+            if values:
+                lines.append(f"| {title} | {fmt(statistics.median(values))} | {fmt(min(values))} to {fmt(max(values))} |")
+        return "\n".join(lines)
     lines = []
     for metric, title, higher_is_better in metrics:
         lines += [f"### {title}", "", "| Commit | Median | Range | Change | Verdict |", "|---|---:|---:|---:|---|"]
         before = []
         for commit in commits:
-            valid = [r["metrics"].get(metric) for r in records[commit] if not r["problems"]]
-            values = [v for v in valid if v is not None]
+            values = valid_values(records[commit], metric)
             name = f"`{commit[:7]}` {harness.describe(commit)}"
             if not values:
                 lines.append(f"| {name} | n/a | | | |")
@@ -226,7 +237,7 @@ def main():
         server, client = (commit, fixed) if args.vary == "server" else (fixed, commit)
         records[commit].append(measure(server, client, config, slot, repetition, args.inventory))
 
-    text = f"# {args.scenario}, {args.repetitions} runs each, {fixed_role} `{fixed[:7]}`\n\n"
+    text = f"# {args.scenario}, {args.repetitions} runs per commit, {fixed_role} `{fixed[:7]}`\n\n"
     text += report(commits, records, METRICS[args.vary])
     path = out / f"report-{commits[0][:7]}-{commits[-1][:7]}.md"
     path.write_text(text)

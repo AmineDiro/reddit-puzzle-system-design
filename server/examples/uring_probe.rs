@@ -19,12 +19,11 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use io_uring::types::{BufRingEntry, Fd, RecvMsgOut, SubmitArgs, Timespec};
+    use io_uring::types::{Fd, RecvMsgOut, SubmitArgs, Timespec};
     use io_uring::{IoUring, cqueue, opcode};
     use std::io;
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicU16, Ordering};
 
     const BUF_SIZE: usize = 2048;
     const ENTRIES: u16 = 8;
@@ -35,23 +34,15 @@ mod linux {
         let mut report = |name: &str, required: bool, result: io::Result<()>| {
             match &result {
                 Ok(()) => println!("ok    {name}"),
-                Err(e) => println!("FAIL  {name}: {e}{}", hint(e)),
+                Err(e) if required => println!("FAIL  {name}: {e}{}", hint(e)),
+                Err(e) => println!("note  {name}: {e}"),
             }
             ok &= result.is_ok() || !required;
         };
 
         report("io_uring setup", true, build().map(drop));
         report("bounded wait (EXT_ARG)", true, bounded_wait());
-        report(
-            "RecvMsgMulti + ProvideBuffers",
-            true,
-            multishot(provide_buffers),
-        );
-        report(
-            "RecvMsgMulti + provided buffer ring",
-            false,
-            multishot(register_ring),
-        );
+        report("RecvMsgMulti + ProvideBuffers", true, multishot());
         report("32 MiB socket buffers", false, socket_buffers());
         ok
     }
@@ -101,8 +92,6 @@ mod linux {
         Ok(())
     }
 
-    type Provide = fn(&mut IoUring, &mut [u8]) -> io::Result<()>;
-
     fn provide_buffers(ring: &mut IoUring, slab: &mut [u8]) -> io::Result<()> {
         let sqe =
             opcode::ProvideBuffers::new(slab.as_mut_ptr(), BUF_SIZE as i32, ENTRIES, 0, 0).build();
@@ -116,45 +105,13 @@ mod linux {
         }
     }
 
-    fn register_ring(ring: &mut IoUring, slab: &mut [u8]) -> io::Result<()> {
-        // SAFETY: a fresh zeroed anonymous mapping, page aligned as required.
-        // It is leaked on purpose: the kernel may use it until the ring closes.
-        let base = unsafe {
-            let ptr = libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            );
-            if ptr == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            ptr.cast::<BufRingEntry>()
-        };
-        // SAFETY: `base` points to `ENTRIES` writable entries.
-        unsafe {
-            ring.submitter()
-                .register_buf_ring_with_flags(base as u64, ENTRIES, 0, 0)?;
-            for i in 0..ENTRIES as usize {
-                let entry = &mut *base.add(i);
-                entry.set_addr(slab[i * BUF_SIZE..].as_mut_ptr() as u64);
-                entry.set_len(BUF_SIZE as u32);
-                entry.set_bid(i as u16);
-            }
-            (*BufRingEntry::tail(base).cast::<AtomicU16>()).store(ENTRIES, Ordering::Release);
-        }
-        Ok(())
-    }
-
     /// Two datagrams must complete from a single multishot submission.
-    fn multishot(provide: Provide) -> io::Result<()> {
+    fn multishot() -> io::Result<()> {
         let mut slab = vec![0u8; BUF_SIZE * ENTRIES as usize];
         // SAFETY: an all-zero msghdr is valid and means "no name, no control".
         let msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
         let mut ring = build()?;
-        provide(&mut ring, &mut slab)?;
+        provide_buffers(&mut ring, &mut slab)?;
 
         let rx = UdpSocket::bind("127.0.0.1:0")?;
         let recv = opcode::RecvMsgMulti::new(Fd(rx.as_raw_fd()), &msghdr, 0).build();
