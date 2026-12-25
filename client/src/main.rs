@@ -1,4 +1,5 @@
 use clap::Parser;
+use core_affinity::CoreId;
 use quinn::Endpoint;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -34,9 +35,13 @@ struct Args {
     warmup_ms: u64,
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// UDP sockets to spread clients over. Each source port hashes to one
-    /// server worker, so use many more endpoints than workers.
-    #[arg(long, default_value_t = 64)]
+    /// Independent threads to spread the clients over. With more than one,
+    /// each is pinned to its own core.
+    #[arg(long, default_value_t = 1)]
+    workers: usize,
+    /// UDP sockets per worker. Each source port hashes to one server worker,
+    /// so use many more endpoints than server workers.
+    #[arg(long, alias = "endpoints-per-worker", default_value_t = 64)]
     endpoints: usize,
     /// Reconnect after a failed or lost connection.
     #[arg(long)]
@@ -77,7 +82,7 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Everything the simulated users of this process have in common.
+/// Everything the simulated users of one worker have in common.
 struct Shared {
     args: Args,
     addr: SocketAddr,
@@ -220,8 +225,38 @@ async fn run_session(
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+/// One shard: a thread with its own runtime, sockets, connections and metrics.
+/// Nothing on the hot path is shared with other shards.
+fn run_worker(worker: usize, core: Option<CoreId>, shared: Shared) {
+    if let Some(core) = core {
+        core_affinity::set_for_current(core);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start the runtime");
+    runtime.block_on(async move {
+        let config = tls::build_optimized_config();
+        let endpoints: Vec<Endpoint> = (0..shared.args.endpoints.max(1))
+            .map(|_| {
+                let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+                endpoint.set_default_client_config(config.clone());
+                endpoint
+            })
+            .collect();
+        let shared = Arc::new(shared);
+        // Clients keep their index, and so their random stream, whatever the
+        // number of workers.
+        let clients = (worker..shared.args.clients).step_by(shared.args.workers);
+        for (i, client) in clients.enumerate() {
+            let endpoint = endpoints[i % endpoints.len()].clone();
+            tokio::spawn(simulate_user(endpoint, shared.clone(), client));
+        }
+        std::future::pending::<()>().await;
+    });
+}
+
+fn main() {
     let args = Args::parse();
     let addr = args
         .target
@@ -229,35 +264,34 @@ async fn main() {
         .trim_start_matches("http://")
         .parse()
         .expect("--target must be IP:PORT");
-    let config = tls::build_optimized_config();
-
-    let endpoints: Vec<Endpoint> = (0..args.endpoints.max(1))
-        .map(|_| {
-            let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-            endpoint.set_default_client_config(config.clone());
-            endpoint
-        })
-        .collect();
-
-    let metrics = Arc::new(LoadMetrics::default());
-    metrics::spawn_csv_exporter(metrics.clone(), &args.id, &args.metrics_dir);
-
+    assert!(args.workers > 0, "--workers must be at least 1");
     println!("Starting {} with {args:?}", args.id);
-    let clients = args.clients;
-    let shared = Arc::new(Shared {
-        paint_after: Instant::now() + Duration::from_millis(args.warmup_ms),
-        args,
-        addr,
-        metrics,
-        encoder: Mutex::default(),
-    });
-    for client in 0..clients {
-        tokio::spawn(simulate_user(
-            endpoints[client % endpoints.len()].clone(),
-            shared.clone(),
-            client,
-        ));
-    }
 
-    std::future::pending::<()>().await;
+    // Only cores this process may use, so a container CPU set is respected.
+    let cores = core_affinity::get_core_ids().unwrap_or_default();
+    let paint_after = Instant::now() + Duration::from_millis(args.warmup_ms);
+    let mut metrics = Vec::new();
+    let mut threads = Vec::new();
+    for worker in 0..args.workers {
+        let shared = Shared {
+            args: args.clone(),
+            addr,
+            paint_after,
+            metrics: Arc::default(),
+            encoder: Mutex::default(),
+        };
+        metrics.push(shared.metrics.clone());
+        // Several processes on one machine would all pin to the first cores.
+        let pin = args.workers > 1 && args.workers <= cores.len();
+        let core = pin.then(|| cores[worker]);
+        let thread = std::thread::Builder::new()
+            .name(format!("shard-{worker}"))
+            .spawn(move || run_worker(worker, core, shared))
+            .expect("failed to start a worker");
+        threads.push(thread);
+    }
+    metrics::spawn_csv_exporter(metrics, &args.id, &args.metrics_dir);
+    for thread in threads {
+        thread.join().expect("a worker panicked");
+    }
 }

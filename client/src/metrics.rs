@@ -32,7 +32,7 @@ impl Counter {
     }
 }
 
-/// Totals for one load generator process, which runs on a single thread.
+/// Totals for one worker.
 #[derive(Default)]
 pub struct LoadMetrics {
     /// Established connections right now.
@@ -77,6 +77,38 @@ impl LoadMetrics {
         let us = lateness.as_micros() as u64;
         let bucket = LATENESS_BOUNDS_US.partition_point(|&bound| bound < us);
         self.lateness[bucket].add(1);
+    }
+
+    /// Every counter, in a fixed order, to aggregate workers field by field.
+    fn counters(&self) -> impl Iterator<Item = &Counter> {
+        [
+            &self.active,
+            &self.failed,
+            &self.connected_total,
+            &self.dropped_total,
+            &self.scheduled,
+            &self.missed,
+            &self.tx_pixels,
+            &self.enqueue_errors,
+            &self.rx_datagrams,
+            &self.rx_bytes,
+            &self.rx_updates,
+            &self.paints_unseen,
+            &self.sampled_quic_datagrams,
+            &self.sampled_read_datagrams,
+        ]
+        .into_iter()
+        .chain(&self.latency)
+        .chain(&self.lateness)
+    }
+
+    fn set_to_sum(&self, workers: &[Arc<LoadMetrics>]) {
+        for (i, total) in self.counters().enumerate() {
+            let sum = workers.iter().filter_map(|w| w.counters().nth(i));
+            total
+                .0
+                .store(sum.map(Counter::get).sum(), Ordering::Relaxed);
+        }
     }
 
     fn header() -> String {
@@ -142,7 +174,7 @@ impl LoadMetrics {
 ///
 /// Runs on its own thread, so rows keep coming even if the load generator is
 /// saturated; a stall would otherwise hide in the very metric that shows it.
-pub fn spawn_csv_exporter(metrics: Arc<LoadMetrics>, id: &str, dir: &str) {
+pub fn spawn_csv_exporter(workers: Vec<Arc<LoadMetrics>>, id: &str, dir: &str) {
     let name = format!("{id}_data.csv");
     let file =
         std::fs::File::create(Path::new(dir).join(&name)).or_else(|_| std::fs::File::create(&name));
@@ -155,9 +187,11 @@ pub fn spawn_csv_exporter(metrics: Arc<LoadMetrics>, id: &str, dir: &str) {
     };
     std::thread::spawn(move || {
         let mut last = [0; 3];
+        let metrics = LoadMetrics::default();
         let _ = writeln!(file, "{}", LoadMetrics::header());
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            metrics.set_to_sum(&workers);
             if writeln!(file, "{}", metrics.row(&mut last)).is_err() {
                 return;
             }
@@ -174,6 +208,21 @@ mod tests {
         let metrics = LoadMetrics::default();
         let columns = LoadMetrics::header().split(',').count();
         assert_eq!(metrics.row(&mut [0; 3]).split(',').count(), columns);
+    }
+
+    #[test]
+    fn workers_are_summed() {
+        let workers = [Arc::new(LoadMetrics::default()), Arc::default()];
+        workers[0].rx_bytes.add(3);
+        workers[1].rx_bytes.add(4);
+        workers[1].record_lateness(Duration::from_secs(9));
+        let total = LoadMetrics::default();
+        total.set_to_sum(&workers);
+        assert_eq!(total.rx_bytes.get(), 7);
+        assert_eq!(total.lateness.last().unwrap().get(), 1);
+        // Catches a field that was added to the struct but not to `counters`.
+        let fields = std::mem::size_of::<LoadMetrics>() / std::mem::size_of::<Counter>();
+        assert_eq!(total.counters().count(), fields);
     }
 
     #[test]
