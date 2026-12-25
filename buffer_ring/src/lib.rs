@@ -98,6 +98,16 @@ impl BufferRing {
         }
     }
 
+    /// Like `get`, for packets that are decrypted in place.
+    pub fn get_mut(&mut self, id: u16, len: usize) -> &mut [u8] {
+        assert!(id < self.count && len <= self.size);
+        // SAFETY: as in `get`, and `&mut self` makes the access exclusive.
+        unsafe {
+            let start = self.data.ptr.add(id as usize * self.size);
+            std::slice::from_raw_parts_mut(start.as_ptr(), len)
+        }
+    }
+
     /// Give a buffer back. The kernel sees it after `publish`.
     pub fn put(&mut self, id: u16) {
         assert!(id < self.count);

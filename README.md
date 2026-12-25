@@ -52,8 +52,8 @@ One process, `N` network workers, one canvas writer. Blue is the ingress path (p
 
 - **`SO_REUSEPORT` sockets**: every worker binds its own UDP socket on port 4433, and the kernel distributes flows between them.
   - *Why*: no shared accept/receive path. A flow hashes to the same socket, so a connection's QUIC state can live on a single worker without locks.
-- **`io_uring` per worker**: the worker fills the submission queue (`RecvMsgMulti`, `SendMsg`, `ProvideBuffers`) and drains the completion queue. Both rings are shared with the kernel.
-  - *Why*: one `submit_and_wait` covers a whole batch of packets instead of one syscall per packet, and a single multishot receive keeps producing completions.
+- **`io_uring` per worker**: the worker fills the submission queue (`RecvMsgMulti`, `SendMsg`) and drains the completion queue. Both rings are shared with the kernel.
+  - *Why*: one `submit_and_wait` covers a whole batch of packets instead of one syscall per packet, and a single multishot receive keeps producing completions. Receive buffers go back through a buffer ring, memory shared with the kernel, instead of one submission each. Packets are still copied from the socket into these buffers.
 - **Pinned network workers**: each worker runs one event loop: drain the CQ, let `quiche` handle TLS + QUIC, then fill the SQ. Connections, buffers and cooldowns are private to the worker.
   - *Why*: a shared-nothing design avoids lock contention and cache-line bouncing, and pinning keeps caches warm.
 - **Preallocated worker memory**: about 140 MB per worker is allocated at startup: a 32 MiB RX slab (16,384 x 2 KiB), 65,536 TX slots (about 104 MB), the timing wheel (2.4 MB) and the connection tables. The kernel socket buffers, up to 32 MiB each way, come on top.
