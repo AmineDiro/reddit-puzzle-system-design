@@ -1,4 +1,5 @@
 pub mod canvas;
+pub mod config;
 pub mod const_settings;
 pub mod cooldown;
 pub mod master;

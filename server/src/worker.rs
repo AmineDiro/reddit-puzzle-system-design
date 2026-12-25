@@ -139,6 +139,7 @@ impl WorkerCore {
     pub fn new(
         master_queue: Arc<SpscRingBuffer<PixelWrite>>,
         port: u16,
+        cooldown_secs: usize,
         stats: Arc<WorkerStats>,
     ) -> Self {
         let mut tx_items = Vec::with_capacity(TX_CAPACITY);
@@ -156,7 +157,7 @@ impl WorkerCore {
         Self {
             master_queue,
             cooldown_master: CooldownArray::new(),
-            timing_wheel: Box::new(TimingWheel::new()),
+            timing_wheel: Box::new(TimingWheel::with_ticks(cooldown_secs)),
             port,
             buffer_slab: vec![0; PKT_BUF_SIZE * (IO_URING_NUM_BUFFERS as usize)],
             transport: TransportState::new(),

@@ -1,11 +1,11 @@
 use server::canvas::Canvas;
+use server::config::{Config, USAGE};
 use server::const_settings::{SERVER_PORT, print_mem_footprint};
 use server::master::{MasterCore, PixelWrite};
 use server::spsc::SpscRingBuffer;
 use server::stats::{self, MasterStats, WorkerStats};
 use server::time::CLOCK;
 use server::worker::WorkerCore;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
@@ -38,18 +38,11 @@ fn main() {
     println!("Bare-metal canvas server initializing...");
 
     let port = SERVER_PORT;
-    let args: Vec<String> = std::env::args().collect();
-    let num_workers_arg = args
-        .iter()
-        .position(|r| r == "-w" || r == "--workers")
-        .and_then(|pos| args.get(pos + 1))
-        .and_then(|val| val.parse::<usize>().ok());
-
-    let stats_dir = args
-        .iter()
-        .position(|r| r == "--stats-dir")
-        .and_then(|pos| args.get(pos + 1))
-        .map(PathBuf::from);
+    let config = Config::parse(std::env::args().skip(1)).unwrap_or_else(|e| {
+        eprintln!("{e}\n\n{USAGE}");
+        std::process::exit(2);
+    });
+    let num_workers_arg = config.workers;
 
     create_certificates().expect("Failed to create certificates");
 
@@ -99,7 +92,10 @@ fn main() {
         worker_queues.push(queue.clone());
         let stats = Arc::new(WorkerStats::default());
         worker_stats.push((stats.clone(), queue.clone()));
-        workers.push((WorkerCore::new(queue, port, stats), core_id));
+        workers.push((
+            WorkerCore::new(queue, port, config.cooldown_secs, stats),
+            core_id,
+        ));
     }
 
     // Initialize Master
@@ -108,7 +104,7 @@ fn main() {
     let master = MasterCore::new(worker_queues, canvas, master_stats.clone());
 
     // Spawned before the main thread is pinned, so it does not share its core.
-    if let Some(dir) = stats_dir {
+    if let Some(dir) = config.stats_dir {
         stats::spawn_exporter(&dir, worker_stats, master_stats)
             .expect("Failed to start stats exporter");
     }
