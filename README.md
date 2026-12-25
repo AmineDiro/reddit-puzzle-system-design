@@ -66,7 +66,7 @@ One process, `N` network workers, one canvas writer. Blue is the ingress path (p
   - *Why*: with exactly one producer and one consumer, no locks or CAS loops are needed. The drain cap stops a busy worker from starving the others.
 - **Single-writer master**: one pinned thread owns the 1000 x 1000 canvas (1 byte per pixel) and applies all writes.
   - *Why*: a single writer removes write races, so the canvas needs no locks or per-pixel atomics.
-- **Snapshots**: every 100 ms the master copies the canvas into a buffer no worker is reading, RLE-compresses it, then publishes it under a new version number. Workers hold a reference while they read, so a buffer is never overwritten under them.
-  - *Why*: workers read a published snapshot while the master keeps writing elsewhere, and compression is done once rather than once per worker. Run detection uses AVX2 or SSE2 on x86-64.
-- **Broadcast**: each worker diffs the new snapshot against the last one it sent and queues only the changed pixels, in numbered datagrams of at most 1,150 bytes. A changed pixel takes 4 bytes: a 24-bit index and an 8-bit color (`--encoding wide` and `palette16` use 5 and 3). Every 60th broadcast is a full RLE canvas instead.
-  - *Why*: diffs keep egress small. Datagrams are unreliable, so the periodic full canvas lets clients recover from lost diffs. A chunk plus QUIC overhead fits the 1,200-byte UDP payload every QUIC path supports.
+- **Updates**: the master notes which pixels change. Every 100 ms it encodes them once into numbered datagrams of at most 1,150 bytes and publishes these to all workers, which share them and never copy the canvas. A changed pixel takes 4 bytes: a 24-bit index and an 8-bit color (`--encoding wide` and `palette16` use 5 and 3).
+  - *Why*: finding and encoding changes happens once rather than once per worker, and costs what changed rather than a pass over a million pixels. A chunk plus QUIC overhead fits the 1,200-byte UDP payload every QUIC path supports.
+- **Full canvas**: every 60th update also carries the whole canvas, RLE-compressed. Run detection uses AVX2 or SSE2 on x86-64.
+  - *Why*: datagrams are unreliable, so the periodic full canvas lets clients recover from lost updates.

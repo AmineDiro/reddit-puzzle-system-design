@@ -1,7 +1,9 @@
-use crate::canvas::{Canvas, Publisher, SnapshotStore};
+use crate::canvas::Canvas;
 use crate::const_settings::{BROADCAST_INTERVAL_MS, MASTER_BATCH_DRAIN};
 use crate::spsc::SpscRingBuffer;
 use crate::stats::MasterStats;
+use crate::updates::{Publisher, UpdateLog};
+use protocol::Encoding;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -90,13 +92,14 @@ impl MasterCore {
     pub fn new(
         workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
         canvas: Canvas,
-        snapshots: Arc<SnapshotStore>,
+        updates: Arc<UpdateLog>,
+        encoding: Encoding,
         stats: Arc<MasterStats>,
     ) -> Self {
         Self {
             workers,
             canvas,
-            publisher: Publisher::new(snapshots),
+            publisher: Publisher::new(updates, encoding),
             stats,
         }
     }
@@ -126,9 +129,10 @@ impl MasterCore {
 
             let now = crate::time::CLOCK.now_ms();
             if now.wrapping_sub(last_broadcast_time) >= broadcast_threshold_ms {
-                let compressed_len = self.publisher.publish(&self.canvas, rle_compress);
-                self.stats.snapshots_encoded.inc();
-                self.stats.snapshot_encoded_bytes.add(compressed_len as u64);
+                if let Some(len) = self.publisher.publish(&mut self.canvas) {
+                    self.stats.snapshots_encoded.inc();
+                    self.stats.snapshot_encoded_bytes.add(len as u64);
+                }
 
                 let interval = now - last_broadcast_time;
                 self.stats.publications.inc();

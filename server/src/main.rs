@@ -1,10 +1,11 @@
-use server::canvas::{Canvas, SnapshotStore};
+use server::canvas::Canvas;
 use server::config::{Config, USAGE};
 use server::const_settings::{SERVER_PORT, print_mem_footprint};
 use server::master::{MasterCore, PixelWrite};
 use server::spsc::SpscRingBuffer;
 use server::stats::{self, MasterStats, WorkerStats};
 use server::time::CLOCK;
+use server::updates::UpdateLog;
 use server::worker::WorkerCore;
 use std::sync::Arc;
 
@@ -85,7 +86,7 @@ fn main() {
     let mut worker_stats = Vec::with_capacity(worker_cores.len());
 
     CLOCK.init();
-    let snapshots = Arc::new(SnapshotStore::default());
+    let updates = Arc::new(UpdateLog::default());
 
     // Initialize Workers
     for &core_id in &worker_cores {
@@ -96,7 +97,7 @@ fn main() {
         workers.push((
             WorkerCore::new(
                 queue,
-                snapshots.clone(),
+                updates.clone(),
                 port,
                 config.cooldown_secs,
                 config.encoding,
@@ -109,7 +110,13 @@ fn main() {
     // Initialize Master
     let canvas = Canvas::new();
     let master_stats = Arc::new(MasterStats::default());
-    let master = MasterCore::new(worker_queues, canvas, snapshots, master_stats.clone());
+    let master = MasterCore::new(
+        worker_queues,
+        canvas,
+        updates,
+        config.encoding,
+        master_stats.clone(),
+    );
 
     // Spawned before the main thread is pinned, so it does not share its core.
     if let Some(dir) = config.stats_dir {

@@ -1,16 +1,14 @@
-use crate::canvas::{Pixels, Snapshot, SnapshotStore, blank};
 use crate::const_settings::{
-    BROADCAST_CHUNK_SIZE, CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE, FULL_BROADCAST_INTERVAL,
-    IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE,
-    SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY,
-    WORKER_MAX_WAIT_MS,
+    BROADCAST_CHUNK_SIZE, CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE, IO_URING_BGID,
+    IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE,
+    SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY, WORKER_MAX_WAIT_MS,
 };
-use crate::delta::Deltas;
 use crate::master::PixelWrite;
 use crate::paint::{Outcome, PaintGate};
 use crate::spsc::SpscRingBuffer;
 use crate::stats::WorkerStats;
 use crate::transport::TransportState;
+use crate::updates::{Update, UpdateLog};
 #[cfg(target_os = "linux")]
 use buffer_ring::BufferRing;
 #[cfg(target_os = "linux")]
@@ -33,16 +31,13 @@ pub struct WorkerCore {
     port: u16,
     transport: TransportState,
     framing: Framing,
-    snapshots: Arc<SnapshotStore>,
+    updates: Arc<UpdateLog>,
     last_version: u64,
+    /// Updates being broadcast; empty between turns.
+    news: Vec<Arc<Update>>,
     tx_items: Box<[TxItem]>,
     tx_free_indices: Vec<usize>,
     msghdr: Box<libc::msghdr>,
-    last_sent_canvas: Pixels,
-    broadcast_ticks: u32,
-    encoding: Encoding,
-    deltas: Deltas,
-    next_sequence: u32,
     /// One chunk of a full canvas with its marker.
     runs: Vec<u8>,
     last_broadcast_ms: Option<u64>,
@@ -177,7 +172,7 @@ fn submit_and_wait(ring: &IoUring) -> usize {
 impl WorkerCore {
     pub fn new(
         master_queue: Arc<SpscRingBuffer<PixelWrite>>,
-        snapshots: Arc<SnapshotStore>,
+        updates: Arc<UpdateLog>,
         port: u16,
         cooldown_secs: usize,
         encoding: Encoding,
@@ -201,8 +196,9 @@ impl WorkerCore {
             port,
             transport: TransportState::new(),
             framing: Framing::new(port),
-            snapshots,
+            updates,
             last_version: 0,
+            news: Vec::new(),
             tx_items: tx_items.into_boxed_slice(),
             tx_free_indices,
             msghdr: Box::new(unsafe {
@@ -211,11 +207,6 @@ impl WorkerCore {
                 msghdr.msg_controllen = MSG_CONTROL_LEN as _; // Enough for IP_PKTINFO
                 msghdr
             }),
-            last_sent_canvas: blank(),
-            broadcast_ticks: 0,
-            encoding,
-            deltas: Deltas::default(),
-            next_sequence: 0,
             runs: Vec::with_capacity(BROADCAST_CHUNK_SIZE),
             last_broadcast_ms: None,
             stats,
@@ -301,11 +292,11 @@ impl WorkerCore {
 
     #[cfg(target_os = "linux")]
     fn handle_broadcast(&mut self) {
-        let Some(snapshot) = self.snapshots.newer_than(self.last_version) else {
+        self.updates.since(self.last_version, &mut self.news);
+        let Some(latest) = self.news.last() else {
             return;
         };
-        self.last_version = snapshot.version;
-        self.broadcast_ticks += 1;
+        self.last_version = latest.version;
 
         let now_ms = crate::time::CLOCK.now_ms();
         if let Some(last_ms) = self.last_broadcast_ms.replace(now_ms) {
@@ -315,33 +306,23 @@ impl WorkerCore {
             self.stats.broadcast_interval_ms_max.raise_to(interval);
         }
 
-        if self.should_broadcast_full() {
-            self.broadcast_full_canvas(&snapshot);
-        } else {
-            self.broadcast_canvas_diff(&snapshot);
+        let mut news = std::mem::take(&mut self.news);
+        for update in news.drain(..) {
+            self.broadcast_deltas(&update);
+            if let Some(runs) = &update.full {
+                self.broadcast_full_canvas(runs);
+            }
         }
+        self.news = news; // keep the allocation
     }
 
     #[cfg(target_os = "linux")]
-    fn should_broadcast_full(&self) -> bool {
-        self.broadcast_ticks == 1 || self.broadcast_ticks % FULL_BROADCAST_INTERVAL == 0
-    }
-
-    #[cfg(target_os = "linux")]
-    fn broadcast_full_canvas(&mut self, snapshot: &Snapshot) {
-        let len = snapshot.compressed().len();
-        self.last_sent_canvas.copy_from_slice(&snapshot.pixels[..]);
+    fn broadcast_full_canvas(&mut self, runs: &[u8]) {
         self.stats.full_broadcasts.inc();
-        self.stats.full_broadcast_bytes.add(len as u64);
-
-        #[cfg(feature = "debug-logs")]
-        println!(
-            "Worker: broadcasting {} bytes of FULL RLE data to client",
-            len
-        );
+        self.stats.full_broadcast_bytes.add(runs.len() as u64);
 
         // Runs take two bytes, so leave an even number after the marker.
-        for chunk in snapshot.compressed().chunks(BROADCAST_CHUNK_SIZE - 2) {
+        for chunk in runs.chunks(BROADCAST_CHUNK_SIZE - 2) {
             self.runs.clear();
             self.runs.push(protocol::RUNS);
             self.runs.extend_from_slice(chunk);
@@ -352,43 +333,19 @@ impl WorkerCore {
     }
 
     #[cfg(target_os = "linux")]
-    fn broadcast_canvas_diff(&mut self, snapshot: &Snapshot) {
-        let old = self.last_sent_canvas.iter_mut();
-        let changes =
-            snapshot
-                .pixels
-                .iter()
-                .zip(old)
-                .enumerate()
-                .filter_map(|(index, (&new, old))| {
-                    (*old != new).then(|| {
-                        *old = new;
-                        (index as u32, new)
-                    })
-                });
-        self.next_sequence = self
-            .deltas
-            .encode(self.encoding, self.next_sequence, changes);
-        if self.deltas.is_empty() {
+    fn broadcast_deltas(&mut self, update: &Update) {
+        let deltas = &update.deltas;
+        if deltas.is_empty() {
             return;
         }
-
         self.stats.delta_broadcasts.inc();
-        self.stats
-            .delta_broadcast_bytes
-            .add(self.deltas.len() as u64);
+        self.stats.delta_broadcast_bytes.add(deltas.len() as u64);
         self.stats
             .delta_broadcast_updates
-            .add(self.deltas.updates() as u64);
-
-        #[cfg(feature = "debug-logs")]
-        println!(
-            "Worker: broadcasting {} bytes of DIFF data to client",
-            self.deltas.len()
-        );
+            .add(deltas.updates() as u64);
 
         for (_, session) in self.transport.connections.iter_mut() {
-            for datagram in self.deltas.datagrams() {
+            for datagram in deltas.datagrams() {
                 count_enqueue(&self.stats, session.conn.dgram_send(datagram));
             }
         }

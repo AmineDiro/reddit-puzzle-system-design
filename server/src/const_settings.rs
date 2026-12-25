@@ -77,12 +77,12 @@ const EST_INCOMING_BUF_USAGE: usize =
 ///   AEAD tag take up to 45 bytes with the longest connection id.
 pub const BROADCAST_CHUNK_SIZE: usize = 1150;
 
-/// How often the master publishes a new canvas snapshot (milliseconds).
+/// How often the master publishes what changed (milliseconds).
 pub const BROADCAST_INTERVAL_MS: u64 = 100;
 
 /// Send a full (RLE-compressed) canvas every N broadcasts instead of a diff.
 /// 60 × 100ms = every 6 seconds.
-pub const FULL_BROADCAST_INTERVAL: u32 = 60;
+pub const FULL_BROADCAST_INTERVAL: u64 = 60;
 
 // ---------------------------------------------------------------------------
 // Cooldown Bitset  (derived from MAX_CONNECTIONS_PER_WORKER)
@@ -260,16 +260,12 @@ pub const MEM_COOLDOWN: usize = COOLDOWN_ARRAY_LEN * std::mem::size_of::<u64>();
 /// Timing wheel: TIMING_WHEEL_TICKS copies of the cooldown bitset.
 pub const MEM_TIMING_WHEEL: usize = TIMING_WHEEL_TICKS * MEM_COOLDOWN;
 
-/// Canvas copy: last_sent_canvas snapshot.
-pub const MEM_CANVAS_COPY: usize = CANVAS_SIZE;
-
 /// Total estimated heap memory per worker (bytes).
-pub const MEM_PER_WORKER: usize =
-    MEM_BUFFER_SLAB + MEM_TX_ITEMS + MEM_COOLDOWN + MEM_TIMING_WHEEL + MEM_CANVAS_COPY;
+pub const MEM_PER_WORKER: usize = MEM_BUFFER_SLAB + MEM_TX_ITEMS + MEM_COOLDOWN + MEM_TIMING_WHEEL;
 
-/// Snapshots shared by all workers: raw plus worst-case compressed canvas. Two
-/// in the steady state, plus one for each that a slow worker still reads.
-pub const MEM_CANVAS_SNAPSHOTS: usize = 2 * CANVAS_SIZE * 3;
+/// The master's canvas, the copy it compares with, and room for the worst-case
+/// compressed canvas. Published updates come on top; they are small.
+pub const MEM_CANVAS: usize = 4 * CANVAS_SIZE;
 
 /// Pretty-print the pre-calculated memory budget to stdout.
 pub fn print_mem_footprint(num_workers: usize) {
@@ -295,10 +291,6 @@ pub fn print_mem_footprint(num_workers: usize) {
         to_mb(MEM_TIMING_WHEEL),
         TIMING_WHEEL_TICKS
     );
-    println!(
-        "    - Canvas Snapshot:    {:>8.2} MB",
-        to_mb(MEM_CANVAS_COPY)
-    );
     println!("    ----------------------------------");
     println!(
         "    TOTAL PER WORKER:     {:>8.2} MB",
@@ -306,13 +298,10 @@ pub fn print_mem_footprint(num_workers: usize) {
     );
     println!();
     println!("  Global Shared Memory:");
-    println!(
-        "    - Canvas Snapshots:   {:>8.2} MB",
-        to_mb(MEM_CANVAS_SNAPSHOTS)
-    );
+    println!("    - Canvas:             {:>8.2} MB", to_mb(MEM_CANVAS));
     println!("    ----------------------------------");
 
-    let total_est = (MEM_PER_WORKER * num_workers) + MEM_CANVAS_SNAPSHOTS;
+    let total_est = (MEM_PER_WORKER * num_workers) + MEM_CANVAS;
     println!(
         "  ESTIMATED TOTAL RSS:    {:>8.2} MB (for {} workers)",
         to_mb(total_est),

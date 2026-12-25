@@ -12,4 +12,5 @@ pub mod stats;
 pub mod time;
 pub mod timing_wheel;
 pub mod transport;
+pub mod updates;
 pub mod worker;
