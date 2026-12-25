@@ -7,12 +7,15 @@ use crate::cid::Cid;
 use crate::snapshot::SnapshotSender;
 use quiche::Connection;
 use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 
 pub struct Session {
     pub conn: Connection,
     pub snapshot: SnapshotSender,
     /// The handshake is done and the first snapshot was requested.
     pub greeted: bool,
+    /// In the ready queue already.
+    queued: bool,
     /// The connection id we chose, and the one the client used before that.
     ids: [Cid; 2],
 }
@@ -23,6 +26,8 @@ pub struct Connections {
     /// Slots below `slots.len()` that are empty.
     free: Vec<u32>,
     by_id: FxHashMap<Cid, u32>,
+    /// Connections that may have packets to send, each at most once.
+    ready: VecDeque<u32>,
     capacity: usize,
 }
 
@@ -31,6 +36,7 @@ impl Connections {
         Self {
             slots: Vec::with_capacity(capacity),
             free: Vec::new(),
+            ready: VecDeque::with_capacity(capacity),
             by_id: FxHashMap::with_capacity_and_hasher(2 * capacity, Default::default()),
             capacity,
         }
@@ -58,6 +64,7 @@ impl Connections {
             conn,
             snapshot: SnapshotSender::default(),
             greeted: false,
+            queued: false,
             ids,
         }));
         let slot = match self.free.pop() {
@@ -89,6 +96,51 @@ impl Connections {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (u32, &mut Session)> {
         let slots = self.slots.iter_mut().enumerate();
         slots.filter_map(|(slot, session)| Some((slot as u32, session.as_deref_mut()?)))
+    }
+
+    /// Something happened that may make a connection send: a packet from the
+    /// client, a timeout, or new data.
+    #[inline]
+    pub fn mark_ready(&mut self, slot: u32) {
+        if let Some(session) = self.get_mut(slot)
+            && !std::mem::replace(&mut session.queued, true)
+        {
+            self.ready.push_back(slot);
+        }
+    }
+
+    /// Queue data on every connection and mark them all ready.
+    pub fn broadcast(&mut self, mut enqueue: impl FnMut(&mut Session)) {
+        for (slot, session) in self.slots.iter_mut().enumerate() {
+            let Some(session) = session else { continue };
+            enqueue(session);
+            if !std::mem::replace(&mut session.queued, true) {
+                self.ready.push_back(slot as u32);
+            }
+        }
+    }
+
+    /// The next connection to serve. It leaves the queue.
+    #[inline]
+    pub fn next_ready(&mut self) -> Option<(u32, &mut Session)> {
+        while let Some(slot) = self.ready.pop_front() {
+            // It may be gone, and its slot may even have a new user.
+            let session = self.slots[slot as usize].as_ref();
+            if session.is_some_and(|session| session.queued) {
+                let session = self.slots[slot as usize].as_mut().unwrap();
+                session.queued = false;
+                return Some((slot, session));
+            }
+        }
+        None
+    }
+
+    /// Serve this connection first next time: it could not send everything.
+    pub fn not_done(&mut self, slot: u32) {
+        if let Some(session) = self.get_mut(slot) {
+            session.queued = true;
+            self.ready.push_front(slot);
+        }
     }
 
     pub fn remove(&mut self, slot: u32) {
@@ -158,6 +210,36 @@ mod tests {
         );
         assert_eq!(table.insert(connection(), [cid(5), cid(6)]), Some(a));
         assert_eq!(table.find(&cid(5)), Some(a));
+    }
+
+    #[test]
+    fn ready_connections_are_served_once_in_order() {
+        let mut table = Connections::new(4);
+        for n in 0..4 {
+            table.insert(connection(), [cid(2 * n), cid(2 * n + 1)]);
+        }
+        let drain = |table: &mut Connections| {
+            std::iter::from_fn(|| table.next_ready().map(|(slot, _)| slot)).collect::<Vec<_>>()
+        };
+        for slot in [2, 0, 2, 9] {
+            table.mark_ready(slot);
+        }
+        assert_eq!(drain(&mut table), [2, 0]);
+        assert_eq!(drain(&mut table), []);
+
+        table.mark_ready(3);
+        table.broadcast(|_| {});
+        assert_eq!(table.next_ready().unwrap().0, 3);
+        table.not_done(3);
+        table.remove(1);
+        assert_eq!(drain(&mut table), [3, 0, 2]);
+
+        // A new user of a slot that was still queued is not served twice.
+        table.mark_ready(0);
+        table.remove(0);
+        assert_eq!(table.insert(connection(), [cid(50), cid(51)]), Some(0));
+        table.mark_ready(0);
+        assert_eq!(drain(&mut table), [0]);
     }
 
     #[test]

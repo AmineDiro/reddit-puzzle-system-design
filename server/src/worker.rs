@@ -18,6 +18,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
+use std::time::Duration;
+
 pub struct TxItem {
     pub buf: [u8; DGRAM_MAX_SEND_SIZE],
     pub addr: libc::sockaddr_in,
@@ -38,6 +40,8 @@ pub struct WorkerCore {
     tx_items: Box<[TxItem]>,
     tx_free_indices: Vec<usize>,
     msghdr: Box<libc::msghdr>,
+    /// Connections whose timer fired; empty between turns.
+    expired: Vec<u32>,
     last_broadcast_ms: Option<u64>,
     stats: Arc<WorkerStats>,
 }
@@ -205,6 +209,7 @@ impl WorkerCore {
                 msghdr.msg_controllen = MSG_CONTROL_LEN as _; // Enough for IP_PKTINFO
                 msghdr
             }),
+            expired: Vec::new(),
             last_broadcast_ms: None,
             stats,
         }
@@ -310,9 +315,9 @@ impl WorkerCore {
             self.broadcast_deltas(&update);
             if let Some(heartbeat) = &update.heartbeat {
                 self.stats.heartbeats.inc();
-                for (_, session) in self.transport.connections.iter_mut() {
+                self.transport.connections.broadcast(|session| {
                     count_enqueue(&self.stats, session.conn.dgram_send(heartbeat));
-                }
+                });
             }
             // It contains the deltas so far; everything later is still queued
             // for every connection. So a client can always continue from it.
@@ -341,11 +346,11 @@ impl WorkerCore {
             .delta_broadcast_updates
             .add(deltas.updates() as u64);
 
-        for (_, session) in self.transport.connections.iter_mut() {
+        self.transport.connections.broadcast(|session| {
             for datagram in deltas.datagrams() {
                 count_enqueue(&self.stats, session.conn.dgram_send(datagram));
             }
-        }
+        });
     }
 
     /// Handle the datagram in a receive buffer.
@@ -399,16 +404,21 @@ impl WorkerCore {
         }
     }
 
+    /// Send what the connections in the ready queue have. Whoever is blocked
+    /// by congestion control comes back with the next acknowledgement or
+    /// timeout; whoever finds no free TX slot stays first in the queue.
     #[cfg(target_os = "linux")]
     fn flush_outgoing(&mut self, ring: &mut IoUring, fd_types: types::Fd) -> usize {
         let mut sqes_added = 0;
-        for (_, session) in self.transport.connections.iter_mut() {
+        while let Some((slot, session)) = self.transport.connections.next_ready() {
             self.stats.flush_visits.inc();
-            if self.tx_free_indices.is_empty() {
-                self.stats.tx_pool_exhausted.inc();
-            }
             session.snapshot.advance(&mut session.conn);
-            while let Some(idx) = self.tx_free_indices.pop() {
+            loop {
+                let Some(idx) = self.tx_free_indices.pop() else {
+                    self.stats.tx_pool_exhausted.inc();
+                    self.transport.connections.not_done(slot);
+                    return sqes_added;
+                };
                 let item = &mut self.tx_items[idx];
                 match session.conn.send(&mut item.buf) {
                     Ok((len, send_info)) => {
@@ -460,10 +470,16 @@ impl WorkerCore {
         // Throttle to every CONN_TIMEOUT_THROTTLE_MS to save massive CPU overhead on 40k+ connections
         if now_ms - *last_timeout_ms >= CONN_TIMEOUT_THROTTLE_MS {
             let mut established = 0;
-            for (_, session) in self.transport.connections.iter_mut() {
+            for (slot, session) in self.transport.connections.iter_mut() {
                 self.stats.timeout_visits.inc();
-                session.conn.on_timeout();
+                if session.conn.timeout() == Some(Duration::ZERO) {
+                    session.conn.on_timeout();
+                    self.expired.push(slot);
+                }
                 established += session.conn.is_established() as u64;
+            }
+            for slot in self.expired.drain(..) {
+                self.transport.connections.mark_ready(slot);
             }
             self.stats.established.set(established);
 
@@ -613,7 +629,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[test]
     fn waiting_without_io_is_bounded() {

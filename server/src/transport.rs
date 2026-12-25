@@ -138,6 +138,7 @@ impl TransportState {
         for user_id in self.awaiting_snapshot.drain(..) {
             if let Some(session) = self.connections.get_mut(user_id) {
                 count += session.snapshot.offer(snapshot) as u64;
+                self.connections.mark_ready(user_id);
             }
         }
         count
@@ -164,6 +165,8 @@ impl TransportState {
         if Self::process_datagrams_internal(session, scratch, &mut self.malformed_datagrams) {
             self.awaiting_snapshot.push(user_id);
         }
+        // Even without paints there may be something to acknowledge.
+        self.connections.mark_ready(user_id);
 
         if scratch.is_empty() {
             None
