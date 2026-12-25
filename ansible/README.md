@@ -113,3 +113,24 @@ ansible/
 | `num_workers` | `47` | `host_vars/canvas-server.yml` | Server worker threads |
 | `nic_iface` | `eth0` | `site.yml` (pin_irqs play) | NIC whose IRQs get pinned |
 | `rmem_max` | 128MB (server) / 64MB (client) | `site.yml` | Kernel socket buffer ceiling |
+
+## Comparing commits
+
+`bench/campaign.py` measures every server commit of a range with one fixed load
+generator and writes a report with plots. Without `--inventory` it runs locally
+in Docker; with it, `campaign.yml` drives the machines configured above.
+
+```bash
+# What would run, without touching any machine
+python3 bench/campaign.py --inventory ansible/inventory.ini --baseline <sha> --head <sha> --dry-run
+# Run, or resume after an interruption
+uv run --with matplotlib python3 bench/campaign.py --inventory ansible/inventory.ini \
+    --baseline <sha> --head <sha> --scenario realistic --repetitions 3
+```
+
+- Run `site.yml` once before, for the toolchain, network and kernel settings.
+- Sources are copied from your machine, so commits need not be pushed.
+- Everything stays in `/opt/canvas-campaign`. Only processes the campaign
+  started are stopped, and it refuses to start if port 4433 is in use.
+- Measurement windows are cut by timestamp: all machines need synchronized clocks.
+- The remote playbook has not been run on real machines yet.

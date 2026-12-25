@@ -1,0 +1,37 @@
+---
+# Stops exactly the processes in the PID file. A PID may have been reused since
+# an interrupted run, so its command line must also belong to the campaign.
+- name: Stop recorded processes
+  ansible.builtin.shell: |
+    cd /opt/canvas-campaign/run 2>/dev/null || exit 0
+    [ -f pids ] || exit 0
+    for signal in TERM KILL; do
+      for pid in $(cat pids); do
+        if tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null | grep -qE '/opt/canvas-campaign/|sampler\.py'; then
+          kill -$signal "$pid" 2>/dev/null
+        fi
+      done
+      sleep 2
+    done
+    rm -f pids
+  changed_when: true
+
+- name: Start from an empty run directory
+  when: not (keep_files | default(false))
+  block:
+    - name: Remove old results
+      ansible.builtin.file:
+        path: /opt/canvas-campaign/run
+        state: absent
+
+    - name: Create the run directory
+      ansible.builtin.file:
+        path: /opt/canvas-campaign/run
+        state: directory
+        mode: "0755"
+
+    - name: Install the sampler
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../bench/sampler.py"
+        dest: /opt/canvas-campaign/run/sampler.py
+        mode: "0644"
