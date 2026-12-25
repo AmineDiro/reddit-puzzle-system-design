@@ -12,7 +12,7 @@ use crate::Shared;
 use crate::metrics::LoadMetrics;
 use crate::pending::PendingPaint;
 use crate::schedule::Schedule;
-use crate::workload::{CANVAS_WIDTH, Workload, unix_ms};
+use crate::workload::{CANVAS_WIDTH, Workload};
 use bytes::{Bytes, BytesMut};
 use protocol::{Message, Tracker};
 use quinn_proto::{
@@ -31,26 +31,20 @@ const BATCH: usize = 128;
 enum Action {
     Connect,
     Paint,
-    /// End of the connection's churn lifetime.
-    Expire,
 }
 
 struct User {
     workload: Workload,
     schedule: Schedule,
-    /// Random stream for connection events.
-    random: Workload,
     pending: PendingPaint,
     validated: bool,
     socket: usize,
-    /// Current session. A closing one is already detached from its user.
     session: Option<usize>,
-    expires: Option<Instant>,
 }
 
 struct Session {
     conn: Connection,
-    /// `None` once the user has moved on and only the QUIC close is left.
+    /// `None` once the connection is lost and only has to drain.
     user: Option<usize>,
     socket: usize,
     established: bool,
@@ -97,21 +91,16 @@ impl Engine {
         let users = (0..args.clients)
             .map(|id| {
                 let mut workload = Workload::new(args.workload, args.seed, &args.id, id);
-                let random = workload.connection_stream();
                 let connect_at = now + workload.random_ms(0, args.max_conn_jitter);
                 actions.push(Reverse((connect_at, Action::Connect, id)));
-                let first_paint = workload
-                    .first_wait(unix_ms() + (connect_at - now).as_millis() as u64)
-                    .map(|wait| connect_at + wait);
+                let first_paint = workload.first_wait().map(|wait| connect_at + wait);
                 User {
                     workload,
                     schedule: Schedule::new(first_paint),
-                    random,
                     pending: PendingPaint::default(),
                     validated: id < args.validate_clients,
                     socket: id % sockets,
                     session: None,
-                    expires: None,
                 }
             })
             .collect();
@@ -180,7 +169,6 @@ impl Engine {
             match action {
                 Action::Connect => self.connect(now, user),
                 Action::Paint => self.paint(now, at, user),
-                Action::Expire => self.expire(now, at, user),
             }
         }
         true
@@ -306,12 +294,6 @@ impl Engine {
         if let Some(at) = user.schedule.next() {
             self.actions.push(Reverse((at, Action::Paint, id)));
         }
-        let churn = self.shared.args.churn_lifetime_ms;
-        if churn > 0 {
-            let at = now + user.random.random_ms(1, 2 * churn);
-            user.expires = Some(at);
-            self.actions.push(Reverse((at, Action::Expire, id)));
-        }
         let validated = user.validated as u64;
         let metrics = self.metrics();
         metrics.connected_total.add(1);
@@ -319,7 +301,7 @@ impl Engine {
         metrics.validated_active.add(validated);
     }
 
-    /// The connection is gone without the user asking for it.
+    /// The connection is gone: count it and try again later.
     fn lost(&mut self, now: Instant, slot: usize) {
         let Some(session) = &mut self.sessions[slot] else {
             return;
@@ -327,49 +309,27 @@ impl Engine {
         let Some(id) = session.user.take() else {
             return;
         };
-        let established = session.established;
-        stop_counting_sync(session, &self.shared.metrics);
-        self.detach(id, established);
-        if established {
-            self.metrics().dropped_total.add(1);
+        let user = &mut self.users[id];
+        user.session = None;
+        let metrics = &self.shared.metrics;
+        if session.established {
+            metrics.active.sub(1);
+            metrics.validated_active.sub(user.validated as u64);
+            metrics.dropped_total.add(1);
         } else {
-            self.metrics().failed.add(1);
+            metrics.failed.add(1);
+        }
+        if session.sync.take().is_some_and(|sync| sync.counted_synced) {
+            metrics.synced.sub(1);
         }
         self.retry_later(now, id);
     }
 
-    fn detach(&mut self, id: usize, established: bool) {
-        let user = &mut self.users[id];
-        user.session = None;
-        user.expires = None;
-        let validated = user.validated as u64;
-        if established {
-            self.metrics().active.sub(1);
-            self.metrics().validated_active.sub(validated);
-        }
-    }
-
     fn retry_later(&mut self, now: Instant, id: usize) {
         if self.shared.args.reconnect {
-            let at = now + self.users[id].random.random_ms(1000, 3000);
+            let at = now + self.users[id].workload.random_ms(1000, 3000);
             self.actions.push(Reverse((at, Action::Connect, id)));
         }
-    }
-
-    fn expire(&mut self, now: Instant, at: Instant, id: usize) {
-        let user = &mut self.users[id];
-        if user.expires != Some(at) {
-            return; // belongs to an earlier connection
-        }
-        let Some(slot) = user.session else { return };
-        if let Some(session) = &mut self.sessions[slot] {
-            session.user = None;
-            stop_counting_sync(session, &self.shared.metrics);
-            session.conn.close(now, 0u32.into(), Bytes::new());
-        }
-        self.mark_ready(slot);
-        self.detach(id, true);
-        self.connect(now, id);
     }
 
     fn paint(&mut self, now: Instant, at: Instant, id: usize) {
@@ -520,13 +480,6 @@ impl Sync {
                 metrics.synced.sub(1);
             }
         }
-    }
-}
-
-/// The session is over: it no longer counts as synced.
-fn stop_counting_sync(session: &mut Session, metrics: &LoadMetrics) {
-    if session.sync.take().is_some_and(|sync| sync.counted_synced) {
-        metrics.synced.sub(1);
     }
 }
 
@@ -762,22 +715,6 @@ mod tests {
     }
 
     #[test]
-    fn churn_replaces_connections_and_frees_sessions() {
-        let mut world = World::new("--clients 10 --timing idle --churn-lifetime-ms 200");
-        world.run(MS * 10_000);
-        let m = world.metrics.clone();
-        assert!(m.connected_total.get() > 200, "{}", m.connected_total.get());
-        assert_eq!((m.failed.get(), m.dropped_total.get()), (0, 0));
-        assert!((8..=10).contains(&m.active.get()));
-        // Closed sessions drain and their slots are reused.
-        assert!(
-            world.engine.sessions.len() < 60,
-            "{}",
-            world.engine.sessions.len()
-        );
-    }
-
-    #[test]
     fn lost_connections_are_reported_and_retried() {
         let mut world = World::new("--clients 5 --timing idle");
         world.run(MS * 100);
@@ -790,6 +727,8 @@ mod tests {
         world.run(MS * 4000);
         assert_eq!(world.metrics.active.get(), 5);
         assert_eq!(world.server.accepted, 10);
+        // The lost sessions have drained and are gone.
+        assert_eq!(world.engine.sessions.iter().flatten().count(), 5);
     }
 
     #[test]

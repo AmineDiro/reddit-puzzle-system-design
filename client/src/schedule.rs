@@ -68,9 +68,6 @@ mod tests {
             timing: Timing::Interval,
             min_pixel_wait: 40,
             max_pixel_wait: 40,
-            cooldown_ms: 0,
-            burst_period_ms: 0,
-            hotspot_size: 1,
         };
         Workload::new(args, 1, "test", 0)
     }

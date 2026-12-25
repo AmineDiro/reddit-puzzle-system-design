@@ -229,7 +229,7 @@ def analyze(run_dir, config):
     )
 
     # A run that did not apply the intended load must not be compared.
-    if metrics["active_mean"] < 0.99 * config["clients"] and not config.get("churns"):
+    if metrics["active_mean"] < 0.99 * config["clients"]:
         problems.append(f"only {metrics['active_mean']:.0f} of {config['clients']} clients connected")
     if (metrics["fidelity"] or 1) < 0.99:
         problems.append(f"generator sent {metrics['fidelity']:.1%} of the scheduled load")

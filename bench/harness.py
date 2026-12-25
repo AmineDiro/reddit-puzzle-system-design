@@ -125,7 +125,6 @@ def load_config(scenario, profile="local", overrides=None):
     config.update({k: v for k, v in (overrides or {}).items() if v is not None})
     config.pop("comment", None)
     config["scenario"] = scenario
-    config["churns"] = scenario in ("churn", "ramp")
     return config
 
 
@@ -136,7 +135,8 @@ def client_args(config, seed):
         sys.exit("clients must be divisible by processes")
     args = config["client_args"].format(
         cooldown_ms=config["cooldown_secs"] * 1000,
-        burst_ms=(config["cooldown_secs"] + 1) * 1000,
+        # The server counts cooldowns in whole seconds: leave some room.
+        max_wait_ms=(config["cooldown_secs"] + 1) * 1000,
     )
     # Painting starts with the ramp: the warmup absorbs the first phase.
     return (

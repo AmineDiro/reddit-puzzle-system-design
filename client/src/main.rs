@@ -41,10 +41,6 @@ struct Args {
     /// Reconnect after a failed or lost connection.
     #[arg(long)]
     reconnect: bool,
-    /// Close each connection after a random lifetime up to twice this value,
-    /// then reconnect. 0 disables churn.
-    #[arg(long, default_value_t = 0)]
-    churn_lifetime_ms: u64,
     /// Clients that decode every broadcast, to measure updates and
     /// paint-to-visible latency. The others only count datagrams and bytes,
     /// after full QUIC processing.
