@@ -1,5 +1,4 @@
 pub mod canvas;
-pub mod cid;
 pub mod config;
 pub mod connections;
 pub mod const_settings;

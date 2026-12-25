@@ -1,4 +1,3 @@
-use crate::cid::Cid;
 use crate::connections::{Connections, Session};
 use crate::const_settings::{
     DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS,
@@ -75,7 +74,12 @@ impl TransportState {
 
     /// Accept a connection whose first packet is addressed to `dcid`. Returns
     /// its user id.
-    fn accept_connection(&mut self, dcid: Cid, local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+    fn accept_connection(
+        &mut self,
+        dcid: &[u8],
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Option<u32> {
         if self.connections.is_full() {
             #[cfg(feature = "debug-logs")]
             println!("Worker at capacity, rejecting connection from {:?}", peer);
@@ -85,7 +89,8 @@ impl TransportState {
         rand::thread_rng().fill(&mut scid);
         let id = quiche::ConnectionId::from_ref(&scid);
         let conn = quiche::accept(&id, None, local, peer, &mut self.config).ok()?;
-        self.connections.insert(conn, [Cid::new(&scid)?, dcid])
+        self.connections
+            .insert(conn, [scid.to_vec(), dcid.to_vec()])
     }
 
     /// The user a packet belongs to; an initial packet may bring a new one.
@@ -96,8 +101,7 @@ impl TransportState {
         local: SocketAddr,
         peer: SocketAddr,
     ) -> Option<u32> {
-        let dcid = Cid::new(dcid)?;
-        match self.connections.find(&dcid) {
+        match self.connections.find(dcid) {
             None if ty == quiche::Type::Initial => self.accept_connection(dcid, local, peer),
             known => known,
         }

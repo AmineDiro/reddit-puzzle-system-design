@@ -3,7 +3,6 @@
 //! One hash lookup turns the id in a packet into a slot. Everything else,
 //! including the passes over all connections, uses the slots directly.
 
-use crate::cid::Cid;
 use crate::snapshot::SnapshotSender;
 use quiche::Connection;
 use rustc_hash::FxHashMap;
@@ -17,7 +16,7 @@ pub struct Session {
     /// In the ready queue already.
     queued: bool,
     /// The connection id we chose, and the one the client used before that.
-    ids: [Cid; 2],
+    ids: [Vec<u8>; 2],
 }
 
 pub struct Connections {
@@ -25,7 +24,7 @@ pub struct Connections {
     slots: Vec<Option<Box<Session>>>,
     /// Slots below `slots.len()` that are empty.
     free: Vec<u32>,
-    by_id: FxHashMap<Cid, u32>,
+    by_id: FxHashMap<Vec<u8>, u32>,
     /// Connections that may have packets to send, each at most once.
     ready: VecDeque<u32>,
     capacity: usize,
@@ -56,7 +55,7 @@ impl Connections {
 
     /// Add a connection known by both ids. Returns its user id, or `None` if
     /// the table is full.
-    pub fn insert(&mut self, conn: Connection, ids: [Cid; 2]) -> Option<u32> {
+    pub fn insert(&mut self, conn: Connection, ids: [Vec<u8>; 2]) -> Option<u32> {
         if self.is_full() {
             return None;
         }
@@ -65,7 +64,7 @@ impl Connections {
             snapshot: SnapshotSender::default(),
             greeted: false,
             queued: false,
-            ids,
+            ids: ids.clone(),
         }));
         let slot = match self.free.pop() {
             Some(slot) => {
@@ -84,7 +83,7 @@ impl Connections {
     }
 
     #[inline]
-    pub fn find(&self, id: &Cid) -> Option<u32> {
+    pub fn find(&self, id: &[u8]) -> Option<u32> {
         self.by_id.get(id).copied()
     }
 
@@ -171,8 +170,8 @@ impl Connections {
 mod tests {
     use super::*;
 
-    fn cid(n: u8) -> Cid {
-        Cid::new(&[n; 8]).unwrap()
+    fn cid(n: u8) -> Vec<u8> {
+        vec![n; 8]
     }
 
     fn connection() -> Connection {
