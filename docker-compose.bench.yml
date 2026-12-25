@@ -44,6 +44,9 @@ services:
 
   loadgen:
     <<: *common
+    # An overloaded generator queues without bound: contain it in the VM.
+    mem_limit: ${CLIENT_MEMORY:-5g}
+    memswap_limit: ${CLIENT_MEMORY:-5g}
     cpuset: ${CLIENT_CPUS}
     volumes:
       - artifacts:/artifacts:ro
