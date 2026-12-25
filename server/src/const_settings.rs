@@ -215,6 +215,10 @@ pub const MASTER_BATCH_DRAIN: usize = 4096;
 // QUIC / quiche Configuration
 // ---------------------------------------------------------------------------
 
+/// Close a connection after this long without a packet from its client
+/// (milliseconds). Clients must send keep-alives more often than this.
+pub const QUIC_IDLE_TIMEOUT_MS: u64 = 60_000;
+
 /// Initial QUIC max data (connection-level flow control window).
 pub const QUIC_INITIAL_MAX_DATA: u64 = 10_000_000;
 
