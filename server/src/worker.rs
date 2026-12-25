@@ -1,3 +1,4 @@
+use crate::config::Config;
 use crate::const_settings::{
     CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS,
     IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE,
@@ -161,7 +162,7 @@ impl WorkerCore {
         master_queue: Arc<SpscRingBuffer<PixelWrite>>,
         updates: Arc<UpdateLog>,
         port: u16,
-        cooldown_secs: usize,
+        config: &Config,
         stats: Arc<WorkerStats>,
     ) -> Self {
         let mut tx_items = Vec::with_capacity(TX_CAPACITY);
@@ -178,10 +179,10 @@ impl WorkerCore {
 
         Self {
             master_queue,
-            gate: PaintGate::new(cooldown_secs),
+            gate: PaintGate::new(config.cooldown_secs),
             port,
             buffer_slab: vec![0; PKT_BUF_SIZE * (IO_URING_NUM_BUFFERS as usize)],
-            transport: TransportState::new(),
+            transport: TransportState::new(config.max_clients),
             framing: Framing::new(port),
             updates,
             last_version: 0,
@@ -487,6 +488,9 @@ impl WorkerCore {
             self.stats
                 .datagrams_malformed
                 .set(self.transport.malformed_datagrams);
+            self.stats
+                .refused_packets
+                .set(self.transport.refused_packets);
 
             *last_timeout_ms = now_ms;
         }

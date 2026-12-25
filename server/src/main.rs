@@ -79,6 +79,12 @@ fn main() {
     );
 
     print_mem_footprint(num_workers);
+    let max_clients = num_workers * config.max_clients;
+    println!(
+        "Limits: {max_clients} clients ({} per worker), {} paints/s",
+        config.max_clients,
+        max_clients / config.cooldown_secs
+    );
 
     let mut worker_queues = Vec::with_capacity(worker_cores.len());
     let mut workers = Vec::with_capacity(worker_cores.len());
@@ -95,7 +101,7 @@ fn main() {
         let stats = Arc::new(WorkerStats::default());
         worker_stats.push((stats.clone(), queue.clone()));
         workers.push((
-            WorkerCore::new(queue, updates.clone(), port, config.cooldown_secs, stats),
+            WorkerCore::new(queue, updates.clone(), port, &config, stats),
             core_id,
         ));
     }

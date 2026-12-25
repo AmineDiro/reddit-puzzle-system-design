@@ -98,6 +98,8 @@ counters! {
         snapshots_sent,
         /// Lost deltas sent again.
         deltas_resent,
+        /// First packets of clients that came when the worker was full.
+        refused_packets,
     }
 }
 
@@ -157,7 +159,7 @@ mod tests {
     fn counters_line_up_with_their_names() {
         let stats = WorkerStats::default();
         stats.established.set(7);
-        stats.deltas_resent.set(9);
+        stats.refused_packets.set(9);
 
         let values = stats.values();
         assert_eq!(values.len(), WorkerStats::NAMES.len());

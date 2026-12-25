@@ -242,8 +242,9 @@ pub const QUIC_INITIAL_MAX_STREAMS_UNI: u64 = 100;
 /// Heuristic: must hold all chunks of one broadcast round per connection.
 ///   A round is typically 1-5 datagrams. dgram_send is best-effort: if a
 ///   client cannot keep up, the overflow is dropped, the client sees the gap
-///   and asks for a snapshot.
-pub const QUIC_DGRAM_QUEUE_LEN: usize = 1000;
+///   and asks for it later. The limit bounds the memory of a slow client to
+///   about 150 KB; the updates that can be sent again fit twice.
+pub const QUIC_DGRAM_QUEUE_LEN: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Connection Maintenance

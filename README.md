@@ -76,3 +76,5 @@ going out, purple is the master.
   - *Why*: it is hundreds of times bigger than an update.
 - **Repairs have a limit.** Per update, a worker starts at most 2 MB of full canvases and 2 MB of repeated updates. The others wait for the next one.
   - *Why*: an overloaded server loses packets. Without a limit, repairing them would overload it more.
+- **A maximum number of clients.** `--max-clients N` sets how many each worker accepts. The server ignores everybody above that.
+  - *Why*: a full server should turn new players away, not slow down everybody.

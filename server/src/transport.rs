@@ -1,10 +1,9 @@
 use crate::connections::{Connections, Session};
 use crate::const_settings::{
-    DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, MAX_RESEND_BYTES_PER_UPDATE,
-    MAX_SNAPSHOT_BYTES_PER_UPDATE, QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS,
-    QUIC_INITIAL_MAX_DATA, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
-    QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, QUIC_INITIAL_MAX_STREAM_DATA_UNI,
-    QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
+    DGRAM_MAX_SEND_SIZE, MAX_RESEND_BYTES_PER_UPDATE, MAX_SNAPSHOT_BYTES_PER_UPDATE,
+    QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS, QUIC_INITIAL_MAX_DATA,
+    QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
+    QUIC_INITIAL_MAX_STREAM_DATA_UNI, QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
 use crate::master::PixelWrite;
 use crate::updates::{Update, deltas_from};
@@ -32,21 +31,18 @@ pub struct TransportState {
 
     /// Datagrams received that are neither a paint nor a resync.
     pub malformed_datagrams: u64,
-}
 
-impl Default for TransportState {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// First packets of clients that came when the table was full.
+    pub refused_packets: u64,
 }
 
 impl TransportState {
     /// Uses the certificate that `main` created in the working directory.
-    pub fn new() -> Self {
-        Self::with_certificate("cert.crt", "key.key")
+    pub fn new(max_clients: usize) -> Self {
+        Self::with_certificate("cert.crt", "key.key", max_clients)
     }
 
-    fn with_certificate(cert: &str, key: &str) -> Self {
+    fn with_certificate(cert: &str, key: &str, max_clients: usize) -> Self {
         let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
 
         // Load WebTransport configurations
@@ -71,12 +67,13 @@ impl TransportState {
         config.load_priv_key_from_pem_file(key).unwrap();
 
         Self {
-            connections: Connections::new(MAX_CONNECTIONS_PER_WORKER),
+            connections: Connections::new(max_clients),
             config,
             pixels_scratch: Vec::with_capacity(128), // Plenty for any single QUIC packet
             awaiting_snapshot: VecDeque::new(),
             awaiting_deltas: VecDeque::new(),
             malformed_datagrams: 0,
+            refused_packets: 0,
         }
     }
 
@@ -88,7 +85,9 @@ impl TransportState {
         local: SocketAddr,
         peer: SocketAddr,
     ) -> Option<u32> {
+        // No answer: that is the cheapest, and the client gives up by itself.
         if self.connections.is_full() {
+            self.refused_packets += 1;
             #[cfg(feature = "debug-logs")]
             println!("Worker at capacity, rejecting connection from {:?}", peer);
             return None;
@@ -258,7 +257,7 @@ mod tests {
             std::fs::write(&cert, pair.cert.pem()).unwrap();
             std::fs::write(&key, pair.key_pair.serialize_pem()).unwrap();
         });
-        TransportState::with_certificate(cert.to_str().unwrap(), key.to_str().unwrap())
+        TransportState::with_certificate(cert.to_str().unwrap(), key.to_str().unwrap(), 3)
     }
 
     /// Complete a handshake in memory with a client using `cid_len`-byte ids.
@@ -338,6 +337,19 @@ mod tests {
         let huge: Arc<[u8]> = vec![0; MAX_SNAPSHOT_BYTES_PER_UPDATE * 2].into();
         assert_eq!(server.offer_snapshot(&huge), 1);
         assert_eq!(server.offer_snapshot(&huge), 0);
+    }
+
+    #[test]
+    fn clients_beyond_the_limit_are_refused() {
+        let mut server = server();
+        let _clients = [1000, 1001, 1002].map(|port| connect(&mut server, port, 8));
+        let id = quiche::ConnectionId::from_ref(&[9; 8]);
+        let (client, local) = (addr(1, 1003), addr(2, 4433));
+        let mut conn = quiche::connect(None, &id, client, local, &mut server.config).unwrap();
+        let mut buf = [0; 1500];
+        let (len, _) = conn.send(&mut buf).unwrap();
+        server.handle_incoming(&mut buf[..len], client, local);
+        assert_eq!((server.connections.len(), server.refused_packets), (3, 1));
     }
 
     #[test]
