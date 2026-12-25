@@ -42,7 +42,7 @@ METRICS = [
     ("other_cpu_cores", None),
 ]
 
-# Identical builds differ by up to this much (see client_benchmarks.md).
+# Identical builds differ by up to this much (see docs/client_benchmarks.md).
 MIN_CHANGE = 0.02
 
 
