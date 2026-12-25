@@ -14,17 +14,20 @@ pub const LATENESS_BOUNDS_US: [u64; 13] = [
     100, 250, 500, 1000, 1500, 2000, 3000, 5000, 10_000, 20_000, 50_000, 100_000, 1_000_000,
 ];
 
+/// A counter with one writer, the worker thread that owns it, and any number of
+/// readers. That makes an update a plain load and store instead of an atomic
+/// read-modify-write, while the exporter still sees every total.
 #[derive(Default)]
 pub struct Counter(AtomicU64);
 
 impl Counter {
     #[inline(always)]
     pub fn add(&self, n: u64) {
-        self.0.fetch_add(n, Ordering::Relaxed);
+        self.0.store(self.get().wrapping_add(n), Ordering::Relaxed);
     }
     #[inline(always)]
     pub fn sub(&self, n: u64) {
-        self.0.fetch_sub(n, Ordering::Relaxed);
+        self.0.store(self.get().wrapping_sub(n), Ordering::Relaxed);
     }
     #[inline(always)]
     pub fn get(&self) -> u64 {
