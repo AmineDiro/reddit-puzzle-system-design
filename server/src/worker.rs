@@ -61,7 +61,9 @@ impl Framing {
         Self { local_port }
     }
 
-    pub fn parse<'a>(&self, buf: &'a mut [u8]) -> RecvMsgFrame<'a> {
+    /// Split a buffer filled by `RecvMsgMulti`. Returns `None` for a datagram
+    /// that did not fit into the buffer.
+    pub fn parse<'a>(&self, buf: &'a mut [u8]) -> Option<RecvMsgFrame<'a>> {
         // Layout of RecvMsgMulti buffer:
         // 16 bytes: io_uring_recvmsg_out
         // namelen (padded to msghdr.msg_namelen): peer address
@@ -84,7 +86,7 @@ impl Framing {
         let peer_addr =
             if namelen >= std::mem::size_of::<libc::sockaddr_in>() && namelen <= msg_namelen_cap {
                 let sin: libc::sockaddr_in =
-                    unsafe { std::ptr::read(buf[name_pos..].as_ptr() as *const _) };
+                    unsafe { std::ptr::read_unaligned(buf[name_pos..].as_ptr() as *const _) };
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                 let port = u16::from_be(sin.sin_port);
                 SocketAddr::V4(SocketAddrV4::new(ip, port))
@@ -99,26 +101,31 @@ impl Framing {
             let cmsg_end = control_pos + controllen;
             while cmsg_pos + std::mem::size_of::<libc::cmsghdr>() <= cmsg_end {
                 let cmsg: libc::cmsghdr =
-                    unsafe { std::ptr::read(buf[cmsg_pos..].as_ptr() as *const _) };
+                    unsafe { std::ptr::read_unaligned(buf[cmsg_pos..].as_ptr() as *const _) };
                 if cmsg.cmsg_level == libc::IPPROTO_IP && cmsg.cmsg_type == libc::IP_PKTINFO {
-                    let info: libc::in_pktinfo =
-                        unsafe { std::ptr::read(buf[cmsg_pos + 16..].as_ptr() as *const _) };
+                    let info: libc::in_pktinfo = unsafe {
+                        std::ptr::read_unaligned(buf[cmsg_pos + 16..].as_ptr() as *const _)
+                    };
                     local_ip = Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr));
                     break;
                 }
                 let len = (cmsg.cmsg_len as usize + 7) & !7;
+                if len == 0 {
+                    break;
+                }
                 cmsg_pos += len;
             }
         }
         let local_addr = SocketAddr::V4(SocketAddrV4::new(local_ip, self.local_port));
 
-        let payload = &mut buf[payload_pos..payload_pos + payloadlen];
+        // The kernel reports the full length even if it had to truncate.
+        let payload = buf.get_mut(payload_pos..)?.get_mut(..payloadlen)?;
 
-        RecvMsgFrame {
+        Some(RecvMsgFrame {
             peer_addr,
             local_addr,
             payload,
-        }
+        })
     }
 }
 
@@ -418,17 +425,15 @@ impl WorkerCore {
         }
     }
 
+    /// Handle the datagram in a receive buffer.
     #[cfg(target_os = "linux")]
-    fn handle_incoming_cqe(&mut self, ring: &mut IoUring, flags: u32, fd_types: types::Fd) {
-        let buffer_id = match io_uring::cqueue::buffer_select(flags) {
-            Some(id) => id,
-            None => return,
-        };
-
+    fn handle_datagram(&mut self, buffer_id: u16) {
         let offset = (buffer_id as usize) * PKT_BUF_SIZE;
         let buf = &mut self.buffer_slab[offset..offset + PKT_BUF_SIZE];
-
-        let frame = self.framing.parse(buf);
+        let Some(frame) = self.framing.parse(buf) else {
+            self.stats.rx_errors.inc();
+            return;
+        };
         self.stats.udp_rx_packets.inc();
         self.stats.udp_rx_bytes.add(frame.payload.len() as u64);
 
@@ -451,39 +456,43 @@ impl WorkerCore {
                 }
             }
         }
+    }
 
-        // Replenish buffer back to kernel
-        let replenish_sqe = opcode::ProvideBuffers::new(
+    /// Give a receive buffer back to the kernel.
+    #[cfg(target_os = "linux")]
+    fn return_buffer(&mut self, ring: &mut IoUring, buffer_id: u16) {
+        let offset = (buffer_id as usize) * PKT_BUF_SIZE;
+        let sqe = opcode::ProvideBuffers::new(
             self.buffer_slab[offset..].as_mut_ptr(),
             PKT_BUF_SIZE as i32,
             1,
             IO_URING_BGID,
-            buffer_id as u16,
+            buffer_id,
         )
         .build()
         .user_data(0);
+        Self::push_sqe(&self.stats, ring, &sqe);
+    }
 
-        unsafe {
-            if ring.submission().push(&replenish_sqe).is_err() {
-                self.stats.sqes_submitted.add(ring.submit().unwrap() as u64);
-                ring.submission().push(&replenish_sqe).unwrap();
-            }
-        }
-
-        if !io_uring::cqueue::more(flags) {
-            let recv = opcode::RecvMsgMulti::new(
-                fd_types,
-                self.msghdr.as_ref() as *const _,
-                IO_URING_BGID,
-            )
+    /// Receive datagrams until the kernel ends the operation.
+    #[cfg(target_os = "linux")]
+    fn start_receiving(&mut self, ring: &mut IoUring, fd: types::Fd) {
+        let sqe = opcode::RecvMsgMulti::new(fd, self.msghdr.as_ref() as *const _, IO_URING_BGID)
             .build()
             .user_data(TAG_INCOMING_UDP);
-            unsafe {
-                if ring.submission().push(&recv).is_err() {
-                    ring.submit().unwrap();
-                    ring.submission().push(&recv).unwrap();
-                }
-            }
+        Self::push_sqe(&self.stats, ring, &sqe);
+    }
+
+    /// Queue a submission entry, submitting the pending ones if there is no room.
+    #[cfg(target_os = "linux")]
+    fn push_sqe(stats: &WorkerStats, ring: &mut IoUring, sqe: &io_uring::squeue::Entry) {
+        // SAFETY: entries only point into `buffer_slab`, `msghdr` and
+        // `tx_items`, heap memory that outlives the ring and never moves. A TX
+        // item is not reused before its completion.
+        while unsafe { ring.submission().push(sqe) }.is_err() {
+            stats
+                .sqes_submitted
+                .add(ring.submit().expect("io_uring submission failed") as u64);
         }
     }
 
@@ -524,13 +533,7 @@ impl WorkerCore {
                             .build()
                             .user_data(TAG_OUTGOING_UDP | ((idx as u64) << 8));
 
-                        unsafe {
-                            if ring.submission().push(&send_sqe).is_err() {
-                                // flush the pending items to the Linux kernel, making room for the new job, and then retry pushing it.
-                                self.stats.sqes_submitted.add(ring.submit().unwrap() as u64);
-                                ring.submission().push(&send_sqe).unwrap();
-                            }
-                        }
+                        Self::push_sqe(&self.stats, ring, &send_sqe);
                         self.stats.udp_tx_packets.inc();
                         self.stats.udp_tx_bytes.add(len as u64);
                         sqes_added += 1;
@@ -588,34 +591,20 @@ impl WorkerCore {
                     self.stats.tx_errors.inc();
                 }
             } else if user_data == TAG_INCOMING_UDP {
-                // result is the OP specific code
-                // for RecvMsgMulti it is equivalent to the return value of the read(2)
-                if result >= 0 {
-                    self.handle_incoming_cqe(ring, flags, fd_types);
-                } else {
-                    if result == -libc::ENOBUFS {
-                        self.stats.rx_buffers_exhausted.inc();
-                    } else {
-                        self.stats.rx_errors.inc();
-                    }
-                    #[cfg(feature = "debug-logs")]
-                    println!("CQE error in RecvMsgMulti: {}", result);
-
-                    if !io_uring::cqueue::more(flags) {
-                        let recv = opcode::RecvMsgMulti::new(
-                            fd_types,
-                            self.msghdr.as_ref() as *const _,
-                            IO_URING_BGID,
-                        )
-                        .build()
-                        .user_data(TAG_INCOMING_UDP);
-                        unsafe {
-                            if ring.submission().push(&recv).is_err() {
-                                ring.submit().unwrap();
-                                ring.submission().push(&recv).unwrap();
-                            }
+                match result {
+                    // The buffer goes back whatever its content was.
+                    0.. => {
+                        if let Some(id) = io_uring::cqueue::buffer_select(flags) {
+                            self.handle_datagram(id);
+                            self.return_buffer(ring, id);
                         }
                     }
+                    _ if result == -libc::ENOBUFS => self.stats.rx_buffers_exhausted.inc(),
+                    _ => self.stats.rx_errors.inc(),
+                }
+                // Errors, but also some successful completions, are the last one.
+                if !io_uring::cqueue::more(flags) {
+                    self.start_receiving(ring, fd_types);
                 }
             }
         }
@@ -630,15 +619,7 @@ impl WorkerCore {
         self.provide_initial_buffers(&mut ring);
 
         let fd_types = types::Fd(fd);
-        // Initial socket receive sqe
-        let recv =
-            opcode::RecvMsgMulti::new(fd_types, self.msghdr.as_ref() as *const _, IO_URING_BGID)
-                .build()
-                .user_data(TAG_INCOMING_UDP);
-
-        unsafe {
-            ring.submission().push(&recv).unwrap();
-        }
+        self.start_receiving(&mut ring, fd_types);
         ring.submit().unwrap();
 
         let mut last_tick_sec = crate::time::CLOCK.now_sec();
@@ -685,6 +666,38 @@ impl WorkerCore {
 
             self.maintain_connections(&mut last_timeout_ms);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: usize = 16 + 16 + MSG_CONTROL_LEN;
+
+    /// A receive buffer as the kernel fills it, without address or control data.
+    fn buffer(payload_len: u32) -> Vec<u8> {
+        let mut buf = vec![7; PKT_BUF_SIZE];
+        buf[..16].fill(0);
+        buf[8..12].copy_from_slice(&payload_len.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn frames_are_split() {
+        let mut buf = buffer(100);
+        let frame = Framing::new(4433).parse(&mut buf).unwrap();
+        assert_eq!(frame.payload, [7; 100]);
+        assert_eq!(frame.local_addr.port(), 4433);
+    }
+
+    #[test]
+    fn oversized_datagrams_are_rejected() {
+        let framing = Framing::new(4433);
+        let room = (PKT_BUF_SIZE - HEADER) as u32;
+        assert!(framing.parse(&mut buffer(room)).is_some());
+        assert!(framing.parse(&mut buffer(room + 1)).is_none());
+        assert!(framing.parse(&mut buffer(u32::MAX)).is_none());
     }
 }
 
