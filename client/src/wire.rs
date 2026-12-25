@@ -15,11 +15,7 @@ const ENTRY_SIZE: usize = 5;
 /// One small allocation per paint: measured cheaper than carving paints out of
 /// a shared block, which needs reference counting.
 pub fn encode_paint((x, y, color): (u16, u16, u8)) -> Bytes {
-    let mut buf = [0u8; ENTRY_SIZE];
-    buf[0..2].copy_from_slice(&x.to_ne_bytes());
-    buf[2..4].copy_from_slice(&y.to_ne_bytes());
-    buf[4] = color;
-    Bytes::copy_from_slice(&buf)
+    Bytes::copy_from_slice(&protocol::encode_paint(x, y, color))
 }
 
 pub fn pixel_index((x, y, _): (u16, u16, u8)) -> u32 {
@@ -54,14 +50,6 @@ mod tests {
             out.push(*color);
         }
         out
-    }
-
-    #[test]
-    fn encodes_paints_in_native_order() {
-        let paint = encode_paint((999, 7, 9));
-        assert_eq!(u16::from_ne_bytes([paint[0], paint[1]]), 999);
-        assert_eq!(u16::from_ne_bytes([paint[2], paint[3]]), 7);
-        assert_eq!((paint[4], paint.len()), (9, 5));
     }
 
     #[test]

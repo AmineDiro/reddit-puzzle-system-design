@@ -8,15 +8,17 @@
 //! packet arrives, a QUIC timer fires or a paint is queued, and leaves it once
 //! it has nothing left to send. Idle sessions are never visited.
 
-use crate::Shared;
 use crate::metrics::LoadMetrics;
 use crate::pending::PendingPaint;
 use crate::schedule::Schedule;
 use crate::wire;
 use crate::workload::{Workload, unix_ms};
+use crate::{Shared, Wire};
 use bytes::{Bytes, BytesMut};
+use protocol::{Message, Tracker};
 use quinn_proto::{
-    ClientConfig, Connection, ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, Event,
+    ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
+    Event, StreamEvent, StreamId,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -56,6 +58,22 @@ struct Session {
     in_ready_queue: bool,
     /// The one entry in `timers` that counts; others for this slot are stale.
     timer: Option<Instant>,
+    /// Wire v2 only.
+    sync: Option<Sync>,
+}
+
+/// Which deltas a session has seen, and the snapshot it is receiving.
+struct Sync {
+    tracker: Tracker<()>,
+    counted_synced: bool,
+    incoming: Vec<Incoming>,
+}
+
+struct Incoming {
+    stream: StreamId,
+    /// The first bytes: the number of the first delta after the snapshot.
+    next: [u8; 4],
+    len: usize,
 }
 
 pub struct Engine {
@@ -219,11 +237,14 @@ impl Engine {
             self.sessions[slot] = None;
             return;
         }
-        let (mut connected, mut lost) = (false, false);
+        let (mut connected, mut lost, mut readable) = (false, false, false);
         while let Some(event) = session.conn.poll() {
             match event {
                 Event::Connected => connected = true,
                 Event::ConnectionLost { .. } => lost = true,
+                Event::Stream(StreamEvent::Opened { .. } | StreamEvent::Readable { .. }) => {
+                    readable = true;
+                }
                 _ => {}
             }
         }
@@ -232,6 +253,8 @@ impl Engine {
         }
         if lost {
             self.lost(now, slot);
+        } else if readable {
+            self.read_snapshots(now, slot);
         }
         let Some(session) = &mut self.sessions[slot] else {
             return;
@@ -265,6 +288,7 @@ impl Engine {
             established: false,
             in_ready_queue: false,
             timer: None,
+            sync: None,
         };
         if handle.0 >= self.sessions.len() {
             self.sessions.resize_with(handle.0 + 1, || None);
@@ -278,6 +302,13 @@ impl Engine {
             return;
         };
         session.established = true;
+        if self.shared.args.wire == Wire::V2 {
+            session.sync = Some(Sync {
+                tracker: Tracker::new(self.shared.us_since_start(now) / 1000),
+                counted_synced: false,
+                incoming: Vec::new(),
+            });
+        }
         let Some(id) = session.user else { return };
         let user = &mut self.users[id];
         // Deadlines from offline time are not owed.
@@ -307,6 +338,7 @@ impl Engine {
             return;
         };
         let established = session.established;
+        stop_counting_sync(session, &self.shared.metrics);
         self.detach(id, established);
         if established {
             self.metrics().dropped_total.add(1);
@@ -342,6 +374,7 @@ impl Engine {
         let Some(slot) = user.session else { return };
         if let Some(session) = &mut self.sessions[slot] {
             session.user = None;
+            stop_counting_sync(session, &self.shared.metrics);
             session.conn.close(now, 0u32.into(), Bytes::new());
         }
         self.mark_ready(slot);
@@ -398,24 +431,135 @@ impl Engine {
             return;
         };
         let metrics = &self.shared.metrics;
+        let now_us = self.shared.us_since_start(now);
         while let Some(datagram) = session.conn.datagrams().recv() {
             metrics.rx_datagrams.add(1);
             metrics.rx_bytes.add(datagram.len() as u64);
             let Some(user) = session.user.map(|id| &self.users[id]) else {
                 continue;
             };
-            if !user.validated {
-                continue;
-            }
-            if let Some(mut entries) = wire::delta_entries(&datagram) {
-                metrics.rx_updates.add((datagram.len() / 5) as u64);
-                let pending = &user.pending;
-                if !pending.is_none() && entries.any(|entry| pending.matches(entry)) {
-                    let latency = pending.take(self.shared.us_since_start(now));
-                    metrics.record_latency(latency);
+            match &mut session.sync {
+                None if user.validated => {
+                    if let Some(entries) = wire::delta_entries(&datagram) {
+                        validate(user, metrics, now_us, datagram.len() / 5, entries);
+                    }
                 }
+                None => {}
+                Some(sync) => match protocol::parse(&datagram) {
+                    Some(Message::Delta {
+                        sequence,
+                        encoding,
+                        entries,
+                    }) => {
+                        sync.tracker.delta(now_us / 1000, sequence, (), |()| {});
+                        if user.validated {
+                            let count = entries.len() / encoding.entry_size();
+                            validate(user, metrics, now_us, count, encoding.read(entries));
+                        }
+                    }
+                    Some(Message::Heartbeat { next }) => {
+                        sync.tracker.heartbeat(now_us / 1000, next);
+                    }
+                    None => {}
+                },
             }
         }
+        // Broadcasts and heartbeats come often enough to check for gaps here.
+        if let Some(sync) = &mut session.sync {
+            sync.update(&mut session.conn, metrics, now_us / 1000);
+        }
+    }
+
+    /// Read snapshot streams as data arrives. Their content only counts.
+    fn read_snapshots(&mut self, now: Instant, slot: usize) {
+        let Some(session) = &mut self.sessions[slot] else {
+            return;
+        };
+        let Some(sync) = &mut session.sync else {
+            return;
+        };
+        let metrics = &self.shared.metrics;
+        while let Some(stream) = session.conn.streams().accept(Dir::Uni) {
+            sync.incoming.push(Incoming {
+                stream,
+                next: [0; 4],
+                len: 0,
+            });
+        }
+        let now_ms = self.shared.us_since_start(now) / 1000;
+        let tracker = &mut sync.tracker;
+        sync.incoming.retain_mut(|incoming| {
+            let mut stream = session.conn.recv_stream(incoming.stream);
+            let Ok(mut chunks) = stream.read(true) else {
+                return false;
+            };
+            let open = loop {
+                match chunks.next(usize::MAX) {
+                    Ok(Some(chunk)) => {
+                        for &byte in chunk.bytes.iter().take(4usize.saturating_sub(incoming.len)) {
+                            incoming.next[incoming.len] = byte;
+                            incoming.len += 1;
+                        }
+                        metrics.snapshot_bytes.add(chunk.bytes.len() as u64);
+                    }
+                    Ok(None) => {
+                        let next = u32::from_le_bytes(incoming.next);
+                        if incoming.len == 4 && tracker.accepts(next) {
+                            tracker.snapshot(now_ms, next, |()| {});
+                        }
+                        metrics.snapshots.add(1);
+                        break false;
+                    }
+                    Err(quinn_proto::ReadError::Blocked) => break true,
+                    Err(quinn_proto::ReadError::Reset(_)) => break false,
+                }
+            };
+            let _ = chunks.finalize(); // the session is flushed below anyway
+            open
+        });
+        sync.update(&mut session.conn, metrics, now_ms);
+        self.mark_ready(slot);
+    }
+}
+
+impl Sync {
+    /// Ask for a snapshot if one is needed and keep the gauge right.
+    fn update(&mut self, conn: &mut Connection, metrics: &LoadMetrics, now_ms: u64) {
+        if self.tracker.should_request(now_ms) {
+            let _ = conn.datagrams().send(Bytes::from_static(&protocol::RESYNC));
+            metrics.resyncs.add(1);
+        }
+        let synced = self.tracker.is_synced();
+        if synced != self.counted_synced {
+            self.counted_synced = synced;
+            if synced {
+                metrics.synced.add(1);
+            } else {
+                metrics.synced.sub(1);
+            }
+        }
+    }
+}
+
+/// The session is over: it no longer counts as synced.
+fn stop_counting_sync(session: &mut Session, metrics: &LoadMetrics) {
+    if session.sync.take().is_some_and(|sync| sync.counted_synced) {
+        metrics.synced.sub(1);
+    }
+}
+
+/// Count updates and look for the user's own paint among them.
+fn validate(
+    user: &User,
+    metrics: &LoadMetrics,
+    now_us: u64,
+    count: usize,
+    mut entries: impl Iterator<Item = (u32, u8)>,
+) {
+    metrics.rx_updates.add(count as u64);
+    let pending = &user.pending;
+    if !pending.is_none() && entries.any(|entry| pending.matches(entry)) {
+        metrics.record_latency(pending.take(now_us));
     }
 }
 
@@ -463,6 +607,18 @@ mod tests {
         fn broadcast(&mut self, data: &[u8]) {
             for conn in self.conns.values_mut().filter(|c| !c.is_closed()) {
                 conn.datagrams().send(Bytes::copy_from_slice(data)).unwrap();
+            }
+        }
+
+        /// A 100 KB snapshot for everyone, holding the deltas before `next`.
+        fn send_snapshots(&mut self, next: u32) {
+            for conn in self.conns.values_mut() {
+                let stream = conn.streams().open(Dir::Uni).unwrap();
+                let mut data = next.to_le_bytes().to_vec();
+                data.resize(100_000, 1);
+                let mut send = conn.send_stream(stream);
+                assert_eq!(send.write(&data).unwrap(), data.len());
+                send.finish().unwrap();
             }
         }
 
@@ -529,7 +685,7 @@ mod tests {
                 metrics: metrics.clone(),
                 args,
             };
-            let config = tls::build_optimized_config(&shared.args.buffers);
+            let config = tls::build_optimized_config(&shared.args.buffers, shared.args.wire);
             let clients = shared.clients_of(0);
             Self {
                 engine: Engine::new(shared, config, clients, 4),
@@ -604,6 +760,40 @@ mod tests {
         assert_eq!(world.metrics.rx_updates.get(), 10);
         let latencies: u64 = world.metrics.latency.iter().map(|b| b.get()).sum();
         assert!(latencies > 0);
+    }
+
+    #[test]
+    fn wire_v2_recovers_from_lost_deltas() {
+        let options = "--clients 10 --validate-clients 10 --timing idle --wire v2";
+        let mut world = World::new(options);
+        world.run(MS * 100);
+        world.server.send_snapshots(0);
+        world.run(MS * 50);
+        let m = world.metrics.clone();
+        assert_eq!(
+            (m.synced.get(), m.snapshots.get(), m.resyncs.get()),
+            (10, 10, 0)
+        );
+
+        let encoding = protocol::Encoding::Compact;
+        let delta = |sequence| {
+            let mut delta = protocol::delta_header(encoding, sequence).to_vec();
+            encoding.write(7, 200, &mut delta);
+            delta
+        };
+        world.server.broadcast(&delta(0));
+        world.server.broadcast(&delta(2)); // number 1 is lost
+        world.run(MS * 10);
+        assert_eq!((m.synced.get(), m.rx_updates.get()), (0, 20));
+        world.run(MS * 300);
+        world.server.broadcast(&protocol::heartbeat(3));
+        world.run(MS * 10);
+        assert_eq!(m.resyncs.get(), 10);
+        assert_eq!(world.server.paints.len(), 10); // the RESYNC datagrams
+        assert_eq!(world.server.paints[0][..], protocol::RESYNC);
+        world.server.send_snapshots(2);
+        world.run(MS * 50);
+        assert_eq!((m.synced.get(), m.resyncs.get()), (10, 10));
     }
 
     #[test]

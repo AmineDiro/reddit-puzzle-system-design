@@ -1,3 +1,4 @@
+use crate::Wire;
 use crate::socket::BufferArgs;
 use quinn::ClientConfig;
 use rustls::client::{ServerCertVerified, ServerCertVerifier};
@@ -22,7 +23,7 @@ impl ServerCertVerifier for RecklessVerifier {
     }
 }
 
-pub fn build_optimized_config(buffers: &BufferArgs) -> ClientConfig {
+pub fn build_optimized_config(buffers: &BufferArgs, wire: Wire) -> ClientConfig {
     let mut crypto = rustls::ClientConfig::builder()
         .with_safe_defaults()
         .with_custom_certificate_verifier(Arc::new(RecklessVerifier))
@@ -49,6 +50,13 @@ pub fn build_optimized_config(buffers: &BufferArgs) -> ClientConfig {
     transport.stream_receive_window(0u32.into());
     transport.max_concurrent_bidi_streams(0u32.into());
     transport.max_concurrent_uni_streams(0u32.into());
+
+    // Snapshots arrive on streams, which are read as soon as data comes in.
+    if wire == Wire::V2 {
+        transport.receive_window((256u32 * 1024).into());
+        transport.stream_receive_window((128u32 * 1024).into());
+        transport.max_concurrent_uni_streams(4u32.into());
+    }
 
     // Datagram buffers — enough for a few broadcast chunks.
     transport.datagram_receive_buffer_size(Some(buffers.quic_rcvbuf));

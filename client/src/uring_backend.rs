@@ -58,7 +58,7 @@ pub fn run(worker: usize, shared: Shared) {
 impl Worker {
     fn new(worker: usize, shared: Shared) -> Self {
         let buffers = &shared.args.buffers;
-        let config = tls::build_optimized_config(buffers);
+        let config = tls::build_optimized_config(buffers, shared.args.wire);
         let sockets: Vec<Socket> = (0..shared.args.endpoints.max(1))
             .map(|i| {
                 let (socket, effective) =

@@ -69,6 +69,13 @@ pub struct LoadMetrics {
     /// ...and how many of them the application got to read. The difference was
     /// dropped by a full QUIC receive buffer.
     pub sampled_read_datagrams: Counter,
+    /// Wire v2: clients that miss nothing as far as they know.
+    pub synced: Counter,
+    /// Snapshots received completely, and their size.
+    pub snapshots: Counter,
+    pub snapshot_bytes: Counter,
+    /// Snapshots asked for because of a lost delta.
+    pub resyncs: Counter,
 }
 
 impl LoadMetrics {
@@ -102,6 +109,10 @@ impl LoadMetrics {
             &self.paints_unseen,
             &self.sampled_quic_datagrams,
             &self.sampled_read_datagrams,
+            &self.synced,
+            &self.snapshots,
+            &self.snapshot_bytes,
+            &self.resyncs,
         ]
         .into_iter()
         .chain(&self.latency)
@@ -123,7 +134,8 @@ impl LoadMetrics {
             "timestamp,active,failed,tx_pixels,tx_pps,rx_dgram_s,rx_mbps,\
              connected_total,dropped_total,rx_datagrams,rx_bytes,rx_updates,paints_unseen,\
              timestamp_ms,scheduled,missed,enqueue_errors,\
-             sampled_quic_datagrams,sampled_read_datagrams,validated_active",
+             sampled_quic_datagrams,sampled_read_datagrams,validated_active,\
+             synced,snapshots,snapshot_bytes,resyncs",
         );
         for bound in LATENCY_BOUNDS_MS {
             header.push_str(&format!(",latency_le_{bound}ms"));
@@ -149,7 +161,7 @@ impl LoadMetrics {
             .unwrap_or_default()
             .as_millis();
         let mut row = format!(
-            "{},{},{},{},{},{},{:.3},{},{},{},{},{},{},{timestamp},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{:.3},{},{},{},{},{},{},{timestamp},{},{},{},{},{},{},{},{},{},{}",
             timestamp / 1000,
             self.active.get(),
             self.failed.get(),
@@ -169,6 +181,10 @@ impl LoadMetrics {
             self.sampled_quic_datagrams.get(),
             self.sampled_read_datagrams.get(),
             self.validated_active.get(),
+            self.synced.get(),
+            self.snapshots.get(),
+            self.snapshot_bytes.get(),
+            self.resyncs.get(),
         );
         for bucket in self.latency.iter().chain(&self.lateness) {
             row.push_str(&format!(",{}", bucket.get()));

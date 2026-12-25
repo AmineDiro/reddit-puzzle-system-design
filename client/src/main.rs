@@ -43,6 +43,9 @@ struct Args {
     seed: u64,
     #[arg(long, value_enum, default_value = "quinn")]
     backend: Backend,
+    /// Wire format the server speaks. v2 needs the io_uring backend.
+    #[arg(long, value_enum, default_value = "v1")]
+    wire: Wire,
     /// Independent threads to spread the clients over. With more than one,
     /// each is pinned to its own core.
     #[arg(long, default_value_t = 1)]
@@ -92,6 +95,14 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum Wire {
+    /// The original untagged datagrams.
+    V1,
+    /// Numbered deltas and snapshots on streams, see the `protocol` crate.
+    V2,
+}
+
 /// How a worker drives its connections.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Backend {
@@ -110,6 +121,8 @@ fn main() {
         .parse()
         .expect("--target must be IP:PORT");
     assert!(args.workers > 0, "--workers must be at least 1");
+    let supported = args.wire == Wire::V1 || matches!(args.backend, Backend::Uring);
+    assert!(supported, "--wire v2 needs --backend uring");
     println!("Starting {} with {args:?}", args.id);
 
     // Only cores this process may use, so a container CPU set is respected.

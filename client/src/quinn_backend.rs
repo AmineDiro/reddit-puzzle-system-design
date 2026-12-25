@@ -119,7 +119,7 @@ pub fn run(worker: usize, shared: Shared) {
         .expect("failed to start the runtime");
     runtime.block_on(async move {
         let buffers = &shared.args.buffers;
-        let config = tls::build_optimized_config(buffers);
+        let config = tls::build_optimized_config(buffers, shared.args.wire);
         let endpoints: Vec<Endpoint> = (0..shared.args.endpoints.max(1))
             .map(|i| {
                 let (endpoint, effective) =
