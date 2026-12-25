@@ -10,8 +10,6 @@ use crate::stats::WorkerStats;
 use crate::transport::TransportState;
 use crate::updates::{Update, UpdateLog};
 #[cfg(target_os = "linux")]
-use buffer_ring::BufferRing;
-#[cfg(target_os = "linux")]
 use io_uring::{IoUring, opcode, types};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -30,6 +28,7 @@ pub struct WorkerCore {
     master_queue: Arc<SpscRingBuffer<PixelWrite>>,
     gate: PaintGate,
     port: u16,
+    buffer_slab: Vec<u8>,
     transport: TransportState,
     framing: Framing,
     updates: Arc<UpdateLog>,
@@ -43,13 +42,6 @@ pub struct WorkerCore {
     expired: Vec<u32>,
     last_broadcast_ms: Option<u64>,
     stats: Arc<WorkerStats>,
-}
-
-/// The ring and the memory it writes to, in the order they must be dropped.
-#[cfg(target_os = "linux")]
-struct Io {
-    ring: IoUring,
-    buffers: BufferRing,
 }
 
 unsafe impl Send for WorkerCore {}
@@ -194,6 +186,7 @@ impl WorkerCore {
             master_queue,
             gate: PaintGate::new(cooldown_secs),
             port,
+            buffer_slab: vec![0; PKT_BUF_SIZE * (IO_URING_NUM_BUFFERS as usize)],
             transport: TransportState::new(),
             framing: Framing::new(port),
             updates,
@@ -280,6 +273,25 @@ impl WorkerCore {
     }
 
     #[cfg(target_os = "linux")]
+    fn provide_initial_buffers(&mut self, ring: &mut IoUring) {
+        let provide_bufs_sqe = opcode::ProvideBuffers::new(
+            self.buffer_slab.as_mut_ptr(),
+            PKT_BUF_SIZE as i32,
+            IO_URING_NUM_BUFFERS as u16,
+            IO_URING_BGID,
+            0,
+        )
+        .build()
+        .user_data(0);
+
+        unsafe {
+            ring.submission().push(&provide_bufs_sqe).unwrap();
+        }
+        ring.submit_and_wait(1).unwrap();
+        ring.completion().next();
+    }
+
+    #[cfg(target_os = "linux")]
     fn handle_tick(&mut self, last_tick_sec: &mut u64) {
         let now_sec = crate::time::CLOCK.now_sec();
 
@@ -353,7 +365,9 @@ impl WorkerCore {
 
     /// Handle the datagram in a receive buffer.
     #[cfg(target_os = "linux")]
-    fn handle_datagram(&mut self, buf: &mut [u8]) {
+    fn handle_datagram(&mut self, buffer_id: u16) {
+        let offset = (buffer_id as usize) * PKT_BUF_SIZE;
+        let buf = &mut self.buffer_slab[offset..offset + PKT_BUF_SIZE];
         let Some(frame) = self.framing.parse(buf) else {
             self.stats.rx_errors.inc();
             return;
@@ -381,6 +395,22 @@ impl WorkerCore {
         }
     }
 
+    /// Give a receive buffer back to the kernel.
+    #[cfg(target_os = "linux")]
+    fn return_buffer(&mut self, ring: &mut IoUring, buffer_id: u16) {
+        let offset = (buffer_id as usize) * PKT_BUF_SIZE;
+        let sqe = opcode::ProvideBuffers::new(
+            self.buffer_slab[offset..].as_mut_ptr(),
+            PKT_BUF_SIZE as i32,
+            1,
+            IO_URING_BGID,
+            buffer_id,
+        )
+        .build()
+        .user_data(0);
+        Self::push_sqe(&self.stats, ring, &sqe);
+    }
+
     /// Receive datagrams until the kernel ends the operation.
     #[cfg(target_os = "linux")]
     fn start_receiving(&mut self, ring: &mut IoUring, fd: types::Fd) {
@@ -393,7 +423,8 @@ impl WorkerCore {
     /// Queue a submission entry, submitting the pending ones if there is no room.
     #[cfg(target_os = "linux")]
     fn push_sqe(stats: &WorkerStats, ring: &mut IoUring, sqe: &io_uring::squeue::Entry) {
-        // SAFETY: entries only point into `msghdr` and `tx_items`, heap memory that outlives the ring and never moves. A TX
+        // SAFETY: entries only point into `buffer_slab`, `msghdr` and
+        // `tx_items`, heap memory that outlives the ring and never moves. A TX
         // item is not reused before its completion.
         while unsafe { ring.submission().push(sqe) }.is_err() {
             stats
@@ -499,7 +530,7 @@ impl WorkerCore {
     #[cfg(target_os = "linux")]
     fn process_pending_cqes(
         &mut self,
-        io: &mut Io,
+        ring: &mut IoUring,
         fd_types: types::Fd,
         pending_cqes: &[(u64, i32, u32)],
     ) {
@@ -515,9 +546,8 @@ impl WorkerCore {
                     // The buffer goes back whatever its content was.
                     0.. => {
                         if let Some(id) = io_uring::cqueue::buffer_select(flags) {
-                            self.handle_datagram(io.buffers.get_mut(id, PKT_BUF_SIZE));
-                            io.buffers.put(id);
-                            io.buffers.publish();
+                            self.handle_datagram(id);
+                            self.return_buffer(ring, id);
                         }
                     }
                     _ if result == -libc::ENOBUFS => self.stats.rx_buffers_exhausted.inc(),
@@ -525,7 +555,7 @@ impl WorkerCore {
                 }
                 // Errors, but also some successful completions, are the last one.
                 if !io_uring::cqueue::more(flags) {
-                    self.start_receiving(&mut io.ring, fd_types);
+                    self.start_receiving(ring, fd_types);
                 }
             }
         }
@@ -533,19 +563,15 @@ impl WorkerCore {
 
     #[cfg(target_os = "linux")]
     fn run_linux(&mut self) {
-        let ring = self.setup_io_uring();
-        // SAFETY: `Io` drops the ring before the buffers.
-        let buffers = unsafe {
-            BufferRing::register(&ring, IO_URING_BGID, IO_URING_NUM_BUFFERS, PKT_BUF_SIZE)
-        }
-        .expect("Failed to register receive buffers");
-        let mut io = Io { ring, buffers };
+        let mut ring = self.setup_io_uring();
         let socket = self.setup_socket();
         let fd = socket.as_raw_fd();
 
+        self.provide_initial_buffers(&mut ring);
+
         let fd_types = types::Fd(fd);
-        self.start_receiving(&mut io.ring, fd_types);
-        io.ring.submit().unwrap();
+        self.start_receiving(&mut ring, fd_types);
+        ring.submit().unwrap();
 
         let mut last_tick_sec = crate::time::CLOCK.now_sec();
         let mut last_timeout_ms = crate::time::CLOCK.now_ms() as u128;
@@ -555,7 +581,7 @@ impl WorkerCore {
         let mut pending_cqes: Vec<(u64, i32, u32)> = Vec::with_capacity(u16::MAX as usize);
 
         loop {
-            let submitted = submit_and_wait(&io.ring);
+            let submitted = submit_and_wait(&ring);
             self.stats.wakeups.inc();
             self.stats.sqes_submitted.add(submitted as u64);
 
@@ -567,24 +593,23 @@ impl WorkerCore {
             // would leak it.
             pending_cqes.clear();
             pending_cqes.extend(
-                io.ring
-                    .completion()
+                ring.completion()
                     .map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())),
             );
             let cqes_processed = pending_cqes.len() as u64;
             self.stats.cqes.add(cqes_processed);
             self.stats.cqes_per_wakeup_max.raise_to(cqes_processed);
 
-            self.process_pending_cqes(&mut io, fd_types, &pending_cqes);
+            self.process_pending_cqes(&mut ring, fd_types, &pending_cqes);
 
             // orer important here.
             // we first broadcast to all *established* connections, then we flush the pending sqes.
             // new connections accepted (but not yet established) will not receive the broadcast.
             // We accept them in process_pending_cqes and send ACK from server here
-            let sqes_added = self.flush_outgoing(&mut io.ring, fd_types);
+            let sqes_added = self.flush_outgoing(&mut ring, fd_types);
 
             if cqes_processed > 0 || sqes_added > 0 {
-                io.ring.submission().sync(); // Wake up kernel if SQEs pending
+                ring.submission().sync(); // Wake up kernel if SQEs pending
             }
 
             self.maintain_connections(&mut last_timeout_ms);

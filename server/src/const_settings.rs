@@ -114,20 +114,27 @@ pub const TIMING_WHEEL_TICKS: usize = 300;
 ///
 /// Heuristic: match the kernel socket receive buffer capacity.
 ///   max queued packets = SOCKET_RECV_BUF_SIZE / PKT_BUF_SIZE
-///   A power of two up to 32768, as a provided buffer ring requires.
+///   Capped at u16::MAX (65535) which is the io_uring provided-buffer limit.
 ///
-/// Buffers go back to the kernel after processing each CQE, without a
-/// submission. Under burst, all buffers may fill before we process any. If
-/// that happens, io_uring returns ENOBUFS and RecvMsgMulti is resubmitted;
-/// packets stay safe in the kernel socket buffer meanwhile.
-pub const IO_URING_NUM_BUFFERS: u16 = (SOCKET_RECV_BUF_SIZE / PKT_BUF_SIZE) as u16; // 16384
-const _: () = assert!(IO_URING_NUM_BUFFERS.is_power_of_two() && IO_URING_NUM_BUFFERS <= 32_768);
+/// Buffers are consumed on RX and replenished after processing each CQE.
+/// Under burst, all buffers may fill before we process any. If that happens,
+/// io_uring returns ENOBUFS and RecvMsgMulti is resubmitted — packets stay
+/// safe in the kernel socket buffer until we replenish.
+pub const IO_URING_NUM_BUFFERS: u16 = {
+    let derived = SOCKET_RECV_BUF_SIZE / PKT_BUF_SIZE; // 32MB / 2048 = 16384
+    if derived > u16::MAX as usize {
+        u16::MAX
+    } else {
+        derived as u16
+    }
+};
 
 /// io_uring submission queue depth (must be a power of two).
 ///
-/// Heuristic: must accommodate a full TX flush wave.
+/// Heuristic: must accommodate a full TX flush wave + RX buffer replenish.
 ///   - TX flush: up to MAX_CONNECTIONS_PER_WORKER SendMsg SQEs in one pass
 ///     (one conn.send() per connection for a diff broadcast).
+///   - RX replenish: one ProvideBuffers SQE per processed CQE.
 ///   - When the SQ fills, the code calls submit() and retries, so undersizing
 ///     is safe — it just causes extra syscalls.
 ///

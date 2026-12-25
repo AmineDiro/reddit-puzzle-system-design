@@ -71,14 +71,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843867be96c8daad0d758b57df9392b6d8d271134fce549de6ce169ff98a92af"
 
 [[package]]
-name = "buffer_ring"
-version = "0.1.0"
-dependencies = [
- "io-uring",
- "libc",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -150,7 +142,6 @@ checksum = "3a822ea5bc7590f9d40f1ba12c0dc3c2760f3482c6984db1573ad11031420831"
 name = "client"
 version = "0.1.0"
 dependencies = [
- "buffer_ring",
  "bytes",
  "clap",
  "io-uring",
@@ -588,7 +579,6 @@ dependencies = [
 name = "server"
 version = "0.1.0"
 dependencies = [
- "buffer_ring",
  "core_affinity",
  "io-uring",
  "libc",

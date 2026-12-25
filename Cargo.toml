@@ -1,5 +1,5 @@
 [workspace]
-members = ["buffer_ring", "protocol", "server", "client"]
+members = ["protocol", "server", "client"]
 resolver = "2"
 
 [profile.release]

@@ -6,9 +6,8 @@
 
 use crate::engine::Engine;
 use crate::{Shared, tls};
-use buffer_ring::BufferRing;
 use io_uring::types::{Fd, SubmitArgs, Timespec};
-use io_uring::{IoUring, cqueue, opcode};
+use io_uring::{IoUring, cqueue, opcode, squeue};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -19,14 +18,17 @@ const BUFFERS: u16 = 4096;
 /// Larger than any UDP payload on a 1500-byte MTU path.
 const BUFFER_SIZE: usize = 2048;
 const GROUP: u16 = 0;
+const SQ_ENTRIES: u32 = 1024;
 /// More than all receive buffers, so completions cannot overflow the queue.
 const CQ_ENTRIES: u32 = 4 * BUFFERS as u32;
 const MAX_WAIT: Duration = Duration::from_secs(1);
+/// `user_data` of buffer returns. Receives carry their socket index.
+const PROVIDE: u64 = u64::MAX;
 
 struct Worker {
     // Declared first: the ring must close before the memory it writes to goes.
     ring: IoUring,
-    buffers: BufferRing,
+    buffers: Vec<u8>,
     sockets: Vec<UdpSocket>,
     engine: Engine,
 }
@@ -71,17 +73,15 @@ impl Worker {
             .setup_single_issuer()
             .setup_defer_taskrun()
             .setup_cqsize(CQ_ENTRIES)
-            .build(sockets.len() as u32)
+            .build(SQ_ENTRIES)
             .expect("io_uring is not available");
-        // SAFETY: `ring` is the first field, so it is dropped first.
-        let buffers = unsafe { BufferRing::register(&ring, GROUP, BUFFERS, BUFFER_SIZE) }
-            .expect("provided buffer rings need Linux 5.19");
         let mut this = Self {
             ring,
-            buffers,
+            buffers: vec![0; BUFFERS as usize * BUFFER_SIZE],
             engine: Engine::new(shared, tls::client_config(), sockets.len()),
             sockets,
         };
+        this.provide(0, BUFFERS);
         for socket in 0..this.sockets.len() {
             this.receive(socket);
         }
@@ -105,10 +105,16 @@ impl Worker {
         let now = Instant::now();
         let completions: Vec<_> = self.ring.completion().collect();
         for cqe in completions {
+            if cqe.user_data() == PROVIDE {
+                // Only failures are reported.
+                panic!("cannot provide buffers: error {}", -cqe.result());
+            }
             if let Some(id) = cqueue::buffer_select(cqe.flags()) {
+                let start = id as usize * BUFFER_SIZE;
                 let len = cqe.result().max(0) as usize;
-                self.engine.on_packet(now, self.buffers.get(id, len));
-                self.buffers.put(id);
+                self.engine
+                    .on_packet(now, &self.buffers[start..start + len]);
+                self.provide(id, 1);
             }
             // The receive also ends on errors: out of buffers, or an ICMP error
             // because the server is not up. Both are temporary.
@@ -116,7 +122,6 @@ impl Worker {
                 self.receive(cqe.user_data() as usize);
             }
         }
-        self.buffers.publish();
     }
 
     /// Receive from a socket until further notice.
@@ -125,9 +130,25 @@ impl Worker {
         let sqe = opcode::RecvMulti::new(fd, GROUP)
             .build()
             .user_data(socket as u64);
-        // SAFETY: the entry refers to a socket that lives as long as the ring.
-        // There is room: at most one receive per socket waits here.
-        unsafe { self.ring.submission().push(&sqe) }.expect("submission queue is full");
+        self.push(&sqe);
+    }
+
+    /// Give `count` buffers starting at `first` to the kernel.
+    fn provide(&mut self, first: u16, count: u16) {
+        let addr = self.buffers[first as usize * BUFFER_SIZE..].as_mut_ptr();
+        let sqe = opcode::ProvideBuffers::new(addr, BUFFER_SIZE as i32, count, GROUP, first)
+            .build()
+            .flags(squeue::Flags::SKIP_SUCCESS)
+            .user_data(PROVIDE);
+        self.push(&sqe);
+    }
+
+    fn push(&mut self, sqe: &squeue::Entry) {
+        // SAFETY: entries refer to the sockets and buffers, which live as long
+        // as the ring. The kernel only writes to buffers we gave it.
+        while unsafe { self.ring.submission().push(sqe) }.is_err() {
+            self.ring.submit().expect("io_uring submission failed");
+        }
     }
 
     fn submit_and_wait(&mut self, wait: Duration) {

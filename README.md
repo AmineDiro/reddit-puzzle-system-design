@@ -14,7 +14,6 @@ Building an ultra-high-throughput, low-overhead UDP/QUIC server to handle tens o
 |---|---|
 | `server/` | The canvas server: quiche + io_uring, Linux only |
 | `client/` | The load generator, with a Quinn and an io_uring backend |
-| `buffer_ring/` | io_uring receive buffers, shared by both |
 | `protocol/` | The wire format and loss recovery, shared by both |
 | `bench/` | Benchmark harness and reports, see [bench/README.md](bench/README.md) |
 | `docker/` | Image, compose files and seccomp profile |

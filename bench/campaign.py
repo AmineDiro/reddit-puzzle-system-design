@@ -23,7 +23,7 @@ import sys
 import analyze
 import harness
 
-SERVER_PATHS = ["server", "protocol", "buffer_ring"]
+SERVER_PATHS = ["server", "protocol"]
 ATTEMPTS = 2
 # Identical builds differ by up to this much.
 MIN_CHANGE = 0.02

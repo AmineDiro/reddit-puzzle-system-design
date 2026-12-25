@@ -4,7 +4,6 @@ FROM rust:1-bookworm AS sources
 RUN apt-get update && apt-get install -y cmake clang pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY buffer_ring ./buffer_ring
 COPY protocol ./protocol
 COPY server ./server
 COPY client ./client

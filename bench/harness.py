@@ -21,7 +21,7 @@ ARTIFACTS = "canvas-bench-artifacts"
 CACHE = "canvas-bench-cache"
 SECCOMP = ROOT / "docker" / "seccomp-io-uring.json"
 RESULTS = ROOT / "bench_results"
-SOURCE_DIRS = ["server", "client", "protocol", "buffer_ring"]
+SOURCE_DIRS = ["server", "client", "protocol"]
 
 # Same flags as ansible/roles/build.
 RUSTFLAGS = "-C target-cpu=native"

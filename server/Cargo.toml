@@ -14,7 +14,6 @@ rustc-hash = "2.1.1"
 socket2 = "0.6.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-buffer_ring = { path = "../buffer_ring" }
 io-uring = "0.7.11"
 
 [features]
