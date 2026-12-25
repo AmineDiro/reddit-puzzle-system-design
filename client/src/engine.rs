@@ -19,6 +19,8 @@ use quinn_proto::{
     ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
     Event, StreamEvent, StreamId,
 };
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
@@ -74,6 +76,8 @@ pub struct Engine {
     config: ClientConfig,
     endpoint: Endpoint,
     users: Vec<User>,
+    /// Decides which packets get lost.
+    network: SmallRng,
     /// Indexed by `ConnectionHandle`, which quinn-proto reuses once drained.
     sessions: Vec<Option<Box<Session>>>,
     ready: VecDeque<usize>,
@@ -88,6 +92,7 @@ impl Engine {
         let now = Instant::now();
         let mut actions = BinaryHeap::new();
         let args = &shared.args;
+        let args_seed = args.seed;
         let users = (0..args.clients)
             .map(|id| {
                 let mut workload = Workload::new(args.workload, args.seed, &args.id, id);
@@ -109,6 +114,7 @@ impl Engine {
             shared,
             config,
             users,
+            network: SmallRng::seed_from_u64(args_seed),
             sessions: Vec::new(),
             ready: VecDeque::new(),
             timers: BinaryHeap::new(),
@@ -129,6 +135,10 @@ impl Engine {
 
     /// Handle one received UDP payload.
     pub fn on_packet(&mut self, now: Instant, payload: &[u8]) {
+        let loss = self.shared.args.loss_percent;
+        if loss > 0.0 && self.network.gen_bool(loss / 100.0) {
+            return;
+        }
         let data = BytesMut::from(payload);
         let addr = self.shared.addr;
         let event = self.endpoint.handle(now, addr, None, None, data);

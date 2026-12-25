@@ -1,14 +1,15 @@
 use crate::connections::{Connections, Session};
 use crate::const_settings::{
-    DGRAM_MAX_SEND_SIZE, MAX_RESEND_BYTES_PER_UPDATE, MAX_SNAPSHOT_BYTES_PER_UPDATE,
+    DGRAM_MAX_SEND_SIZE, MAX_CATCH_UP_BYTES_PER_UPDATE, MAX_SNAPSHOT_BYTES_PER_UPDATE,
     QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS, QUIC_INITIAL_MAX_DATA,
     QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
     QUIC_INITIAL_MAX_STREAM_DATA_UNI, QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
 use crate::master::PixelWrite;
-use crate::updates::{Update, deltas_from};
+use crate::updates::{Update, merge};
 use quiche::RecvInfo;
 use rand::Rng;
+use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,7 +28,9 @@ pub struct TransportState {
     pub awaiting_snapshot: VecDeque<u32>,
 
     /// The same for users who miss some deltas.
-    pub awaiting_deltas: VecDeque<u32>,
+    pub awaiting_catch_up: VecDeque<u32>,
+    /// Size of the last snapshot.
+    snapshot_len: usize,
 
     /// Datagrams received that are neither a paint nor a resync.
     pub malformed_datagrams: u64,
@@ -71,7 +74,8 @@ impl TransportState {
             config,
             pixels_scratch: Vec::with_capacity(128), // Plenty for any single QUIC packet
             awaiting_snapshot: VecDeque::new(),
-            awaiting_deltas: VecDeque::new(),
+            awaiting_catch_up: VecDeque::new(),
+            snapshot_len: 0,
             malformed_datagrams: 0,
             refused_packets: 0,
         }
@@ -140,13 +144,15 @@ impl TransportState {
         }
     }
 
-    /// Send lost deltas again to those who wait for them, as far as the limit
-    /// allows. `updates` are the ones that everybody was sent already. Who
-    /// misses older ones needs a snapshot. Returns how many were sent.
-    pub fn resend_deltas(&mut self, updates: &[Arc<Update>]) -> u64 {
+    /// Bring those who miss some deltas to the end of `updates`, as far as the
+    /// limit allows. Who misses older ones, or so many that the canvas is
+    /// smaller, waits for a snapshot instead. Returns how many caught up.
+    pub fn catch_up(&mut self, updates: &[Arc<Update>]) -> u64 {
+        // Many miss the same updates.
+        let mut merged = FxHashMap::default();
         let (mut bytes, mut count) = (0, 0);
-        while bytes < MAX_RESEND_BYTES_PER_UPDATE {
-            let Some(user_id) = self.awaiting_deltas.pop_front() else {
+        while bytes < MAX_CATCH_UP_BYTES_PER_UPDATE {
+            let Some(user_id) = self.awaiting_catch_up.pop_front() else {
                 break;
             };
             let Some(session) = self.connections.get_mut(user_id) else {
@@ -155,18 +161,17 @@ impl TransportState {
             let Some(first) = session.missing.take() else {
                 continue;
             };
-            let Some(deltas) = deltas_from(updates, first) else {
-                if session.snapshot.want() {
-                    self.awaiting_snapshot.push_back(user_id);
+            session.snapshot.want();
+            let pixels = merged.entry(first).or_insert_with(|| merge(updates, first));
+            match pixels {
+                Some(pixels) if pixels.len() <= self.snapshot_len => {
+                    session.snapshot.offer(pixels);
+                    self.connections.mark_ready(user_id);
+                    bytes += pixels.len();
+                    count += 1;
                 }
-                continue;
-            };
-            for datagram in deltas {
-                let _ = session.conn.dgram_send(datagram);
-                bytes += datagram.len();
-                count += 1;
+                _ => self.awaiting_snapshot.push_back(user_id),
             }
-            self.connections.mark_ready(user_id);
         }
         count
     }
@@ -174,6 +179,7 @@ impl TransportState {
     /// Give `snapshot` to those who wait for one, as many as the limit allows
     /// but at least one. Returns to how many.
     pub fn offer_snapshot(&mut self, snapshot: &Arc<[u8]>) -> u64 {
+        self.snapshot_len = snapshot.len();
         let most = (MAX_SNAPSHOT_BYTES_PER_UPDATE / snapshot.len()).max(1) as u64;
         let mut count = 0;
         while count < most {
@@ -212,11 +218,11 @@ impl TransportState {
             session.snapshot.want();
             self.awaiting_snapshot.push_back(user_id);
         }
-        // A snapshot on its way brings everything that is missing.
+        // What is on its way already brings everything that is missing.
         if session.snapshot.is_pending() {
             session.missing = None;
         } else if known_missing.is_none() && session.missing.is_some() {
-            self.awaiting_deltas.push_back(user_id);
+            self.awaiting_catch_up.push_back(user_id);
         }
         // Even without paints there may be something to acknowledge.
         self.connections.mark_ready(user_id);
@@ -398,7 +404,7 @@ mod tests {
         let mut replica = vec![0; CANVAS_SIZE];
         let mut tracker: Tracker<Vec<(u32, u8)>> = Tracker::new(0);
         let (mut streams, mut snapshots, mut losses) = (HashMap::new(), 0, 0);
-        let (mut seen, mut resent, mut buf) = (1, 0, vec![0; 65_536]);
+        let (mut seen, mut caught_up, mut buf) = (1, 0, vec![0; 65_536]);
 
         // Paint for 100 rounds, then let the client catch up. Tracker time
         // runs faster than real time, which QUIC needs for its own timers.
@@ -413,9 +419,6 @@ mod tests {
             } else if tracker.is_synced() && replica == canvas.pixels() {
                 break;
             }
-            // Now and then the server has forgotten what the client misses.
-            let kept = if round % 200 < 100 { 0 } else { seen };
-            resent += server.resend_deltas(&log.since(kept));
             if !server.awaiting_snapshot.is_empty() {
                 log.request_snapshot();
             }
@@ -434,6 +437,9 @@ mod tests {
                     server.offer_snapshot(snapshot);
                 }
             }
+            // At the end the server has forgotten what the client misses.
+            let kept = if round < 60 { 0 } else { seen - 1 };
+            caught_up += server.catch_up(&log.since(kept));
             exchange(
                 &mut server,
                 &mut client,
@@ -476,11 +482,16 @@ mod tests {
                     if !finished {
                         continue;
                     }
-                    let (next, runs) = data.split_first_chunk().unwrap();
+                    let (next, rest) = data.split_first_chunk().unwrap();
                     let next = u32::from_le_bytes(*next);
                     snapshots += 1;
                     if tracker.accepts(next) {
-                        protocol::decode_runs(runs, &mut replica).unwrap();
+                        match rest[0] {
+                            protocol::CANVAS => {
+                                protocol::decode_runs(&rest[1..], &mut replica).unwrap()
+                            }
+                            _ => apply(protocol::read_entries(&rest[1..]).collect(), &mut replica),
+                        }
                         tracker.snapshot(now_ms, next, |e| apply(e, &mut replica));
                     }
                     break;
@@ -491,8 +502,8 @@ mod tests {
             }
         }
         assert!(
-            losses > 0 && resent > 0,
-            "{losses} losses, {resent} resent, {snapshots} snapshots"
+            losses > 0 && caught_up > 0 && snapshots > caught_up + 1,
+            "{losses} losses, {caught_up} caught up, {snapshots} streams"
         );
         assert_eq!(server.malformed_datagrams, 0);
     }

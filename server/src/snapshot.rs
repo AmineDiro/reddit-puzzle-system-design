@@ -1,10 +1,11 @@
-//! Sends canvas snapshots on QUIC streams, as far as flow control allows.
+//! Sends snapshots and merged updates on QUIC streams, as far as flow control
+//! allows.
 
 use quiche::Connection;
 use std::sync::Arc;
 
 /// What one connection still needs. A client gets its first snapshot unasked,
-/// and another one if it misses deltas that are too old to send again.
+/// and later whatever it needs to catch up.
 #[derive(Default)]
 pub struct SnapshotSender {
     wanted: bool,

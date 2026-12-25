@@ -31,6 +31,11 @@ impl Deltas {
         self.bytes.chunks(DATAGRAM_LEN)
     }
 
+    /// The number of datagrams.
+    pub fn len(&self) -> usize {
+        self.bytes.len().div_ceil(DATAGRAM_LEN)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }

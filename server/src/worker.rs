@@ -301,12 +301,6 @@ impl WorkerCore {
         let Some(latest) = news.last() else {
             return;
         };
-        if !self.transport.awaiting_deltas.is_empty() {
-            let mut sent = self.updates.since(0);
-            sent.retain(|update| update.version <= self.last_version);
-            let count = self.transport.resend_deltas(&sent);
-            self.stats.deltas_resent.add(count);
-        }
         self.last_version = latest.version;
 
         for update in &news {
@@ -328,6 +322,10 @@ impl WorkerCore {
                 let count = self.transport.offer_snapshot(snapshot);
                 self.stats.snapshots_sent.add(count);
             }
+        }
+        if !self.transport.awaiting_catch_up.is_empty() {
+            let count = self.transport.catch_up(&self.updates.since(0));
+            self.stats.caught_up.add(count);
         }
         // Not everybody's turn yet, or the update with the snapshot is gone.
         if !self.transport.awaiting_snapshot.is_empty() {

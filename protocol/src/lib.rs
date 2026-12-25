@@ -1,17 +1,18 @@
 //! The wire format shared by server and clients, version 2.
 //!
 //! Live updates travel in unreliable QUIC datagrams. Every delta datagram has
-//! the next number of one sequence, so a client notices a lost one. A snapshot
-//! travels on a reliable unidirectional stream and says which numbers it
-//! already contains. A client that misses deltas asks for them with a resync
-//! datagram, and gets them again, or a snapshot if they are too old.
+//! the next number of one sequence, so a client notices a lost one and asks to
+//! catch up with a resync datagram. The answer travels on a reliable
+//! unidirectional stream: the latest color of every pixel that changed since,
+//! or the whole canvas. It says which deltas it already contains.
 //!
 //! All integers are little-endian.
 //!
 //! ```text
 //! delta      [0x02]         [sequence: u32] [(index: u24, color: u8)...]
 //! heartbeat  [0x10]         [next sequence: u32]
-//! snapshot   [next sequence: u32] [RLE runs: (length: u8, color: u8)...]
+//! canvas     [next sequence: u32] [0x00] [RLE runs: (length: u8, color: u8)...]
+//! pixels     [next sequence: u32] [0x01] [(index: u24, color: u8)...]
 //! resync     [first missing sequence: u32]
 //! paint      [x: u16] [y: u16] [color: u8]
 //! ```
@@ -26,6 +27,15 @@ pub const HEADER_LEN: usize = 5;
 pub const ENTRY_LEN: usize = 4;
 const DELTA: u8 = 0x02;
 const HEARTBEAT: u8 = 0x10;
+
+/// Start of a stream: the first delta it does not contain, and what follows.
+pub const CANVAS: u8 = 0;
+pub const PIXELS: u8 = 1;
+
+pub fn stream_header(next: u32, content: u8) -> [u8; HEADER_LEN] {
+    let [a, b, c, d] = next.to_le_bytes();
+    [a, b, c, d, content]
+}
 
 /// Append a changed pixel to a delta. Canvases can have up to 2^24 pixels.
 pub fn write_entry(index: u32, color: u8, out: &mut Vec<u8>) {

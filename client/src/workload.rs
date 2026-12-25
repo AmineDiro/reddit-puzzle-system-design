@@ -17,6 +17,8 @@ pub enum Pixels {
     Fixed,
     /// A fresh random coordinate and color for every action.
     Uniform,
+    /// The same, but everybody paints in one area of 100 x 100 pixels.
+    Crowded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -83,6 +85,11 @@ impl Workload {
             Pixels::Uniform => (
                 self.rng.gen_range(0..CANVAS_WIDTH),
                 self.rng.gen_range(0..CANVAS_HEIGHT),
+                self.rng.r#gen(),
+            ),
+            Pixels::Crowded => (
+                self.rng.gen_range(400..500),
+                self.rng.gen_range(400..500),
                 self.rng.r#gen(),
             ),
         }

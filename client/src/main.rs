@@ -41,6 +41,9 @@ struct Args {
     /// Reconnect after a failed or lost connection.
     #[arg(long)]
     reconnect: bool,
+    /// Ignore this share of the received packets, like a bad network.
+    #[arg(long, default_value_t = 0.0)]
+    loss_percent: f64,
     /// Clients that decode every broadcast, to measure updates and
     /// paint-to-visible latency. The others only count datagrams and bytes,
     /// after full QUIC processing.

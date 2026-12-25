@@ -11,9 +11,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Updates kept for clients that lost some, and for workers that fall behind.
-/// Who misses more gets a snapshot.
-const HISTORY: usize = 64;
+/// Updates kept for clients that lost some, and for workers that fall behind:
+/// one minute with the default interval. Who misses more gets a snapshot.
+pub const HISTORY: usize = 600;
 
 /// One publication. Never changes.
 pub struct Update {
@@ -26,18 +26,33 @@ pub struct Update {
     /// Sent when nothing has changed for a while, so that clients notice if
     /// they lost the last delta.
     pub heartbeat: Option<[u8; protocol::HEADER_LEN]>,
-    /// The canvas including `deltas`, if someone asked: the number of the next
-    /// delta, then RLE runs.
+    /// The canvas including `deltas`, if someone asked, ready to be streamed.
     pub snapshot: Option<Arc<[u8]>>,
 }
 
-/// The deltas in `updates` from number `from` on. `None` if they start later.
-pub fn deltas_from(updates: &[Arc<Update>], from: u32) -> Option<impl Iterator<Item = &[u8]>> {
-    let numbered = |u: &Arc<Update>| u.first <= from;
-    let start = updates.partition_point(numbered).checked_sub(1)?;
-    let skip = (from - updates[start].first) as usize;
-    let datagrams = updates[start..].iter().flat_map(|u| u.deltas.datagrams());
-    Some(datagrams.skip(skip))
+/// Everything that changed from delta `first` on, as one list with the latest
+/// color of each pixel, ready to be streamed. `None` if `updates` start later.
+pub fn merge(updates: &[Arc<Update>], first: u32) -> Option<Arc<[u8]>> {
+    if updates.first()?.first > first {
+        return None;
+    }
+    let end = |u: &Update| u.first + u.deltas.len() as u32;
+    let missed = &updates[updates.partition_point(|u| end(u) <= first)..];
+    let next = end(updates.last()?);
+    let mut bytes = protocol::stream_header(next, protocol::PIXELS).to_vec();
+    // One bit per pixel: its latest color is in the list already.
+    let mut seen = vec![0u64; CANVAS_SIZE.div_ceil(64)];
+    // Newest first: the first color we meet for a pixel is the latest.
+    for datagram in missed.iter().rev().flat_map(|u| u.deltas.datagrams()) {
+        for (index, color) in protocol::read_entries(&datagram[protocol::HEADER_LEN..]) {
+            let (word, bit) = (index as usize / 64, 1 << (index % 64));
+            if seen[word] & bit == 0 {
+                seen[word] |= bit;
+                protocol::write_entry(index, color, &mut bytes);
+            }
+        }
+    }
+    Some(bytes.into())
 }
 
 #[derive(Default)]
@@ -119,8 +134,7 @@ impl Publisher {
         let wanted = self.log.snapshot_wanted.swap(false, Ordering::AcqRel);
         let snapshot = wanted.then(|| {
             let len = rle_compress(canvas.pixels(), &mut self.runs);
-            let bytes = next
-                .to_le_bytes()
+            let bytes = protocol::stream_header(next, protocol::CANVAS)
                 .into_iter()
                 .chain(self.runs[..len].iter().copied());
             Arc::from_iter(bytes)
@@ -139,6 +153,7 @@ impl Publisher {
 mod tests {
     use super::*;
     use protocol::Message;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
 
     fn setup() -> (Canvas, Arc<UpdateLog>, Publisher) {
         let log = Arc::new(UpdateLog::default());
@@ -177,30 +192,34 @@ mod tests {
     }
 
     #[test]
-    fn deltas_can_be_read_again_from_any_number() {
+    fn a_merge_equals_all_missed_updates() {
+        let mut rng = StdRng::seed_from_u64(1);
         let (mut canvas, log, mut publisher) = setup();
-        // Numbers 0 to 1, none, 2 to 4, 5. The first update expires below.
-        for pixels in [500, 0, 700, 1] {
-            for i in 0..pixels {
-                canvas.set_pixel(i, 0, canvas.pixels()[i] + 1);
+        // The canvas as it was before each update.
+        let mut before = Vec::new();
+        for round in 0..40 {
+            before.push(canvas.pixels().to_vec());
+            // Some updates are empty, others need two datagrams.
+            for _ in 0..[0, 1, 50, 500][round % 4] {
+                canvas.set_pixel(rng.gen_range(0..40), rng.gen_range(0..40), rng.r#gen());
             }
             publisher.publish(&mut canvas);
         }
-        let numbers = |updates: &[Arc<Update>], from| -> Option<Vec<u32>> {
-            let number = |d| match protocol::parse(d) {
-                Some(Message::Delta { sequence, .. }) => sequence,
-                _ => panic!("not a delta"),
-            };
-            Some(deltas_from(updates, from)?.map(number).collect())
-        };
-        let all = log.since(0);
-        for from in 0..=6 {
-            assert_eq!(numbers(&all, from), Some((from..6).collect()));
+        let updates = log.since(0);
+        for (update, mut replica) in updates.iter().zip(before) {
+            let merged = merge(&updates, update.first).unwrap();
+            let (header, entries) = merged.split_at(protocol::HEADER_LEN);
+            let last = updates.last().unwrap();
+            let next = last.first + last.deltas.len() as u32;
+            assert_eq!(header, protocol::stream_header(next, protocol::PIXELS));
+            assert!(entries.len() <= 40 * 40 * protocol::ENTRY_LEN);
+            for (index, color) in protocol::read_entries(entries) {
+                replica[index as usize] = color;
+            }
+            assert!(replica == canvas.pixels());
         }
-        assert_eq!(numbers(&all, 99), Some(vec![]));
-        assert_eq!(numbers(&all[1..], 1), None);
-        assert_eq!(numbers(&all[1..], 2), Some(vec![2, 3, 4, 5]));
-        assert_eq!(numbers(&[], 0), None);
+        assert!(merge(&updates[4..], 0).is_none());
+        assert!(merge(&[], 0).is_none());
     }
 
     #[test]
@@ -216,8 +235,8 @@ mod tests {
         let updates = log.since(1);
         assert!(updates[1].snapshot.is_none());
         let snapshot = updates[0].snapshot.as_ref().unwrap();
-        let (next, runs) = snapshot.split_at(4);
-        assert_eq!(next, [2, 0, 0, 0]); // deltas 0 and 1 are included
+        let (next, runs) = snapshot.split_at(5);
+        assert_eq!(next, protocol::stream_header(2, protocol::CANVAS)); // deltas 0 and 1 are included
         let mut decoded = vec![9; CANVAS_SIZE];
         protocol::decode_runs(runs, &mut decoded).unwrap();
         assert!(decoded == canvas.pixels());
@@ -241,15 +260,15 @@ mod tests {
     #[test]
     fn a_slow_worker_gets_the_recent_updates() {
         let (mut canvas, log, mut publisher) = setup();
-        for i in 0..200 {
+        for i in 0..800 {
             canvas.set_pixel(i, 0, 1);
             publisher.publish(&mut canvas);
         }
         let updates = log.since(3);
         assert_eq!(updates.len(), HISTORY);
-        assert_eq!(updates.last().unwrap().version, 200);
+        assert_eq!(updates.last().unwrap().version, 800);
         // The gap between 2 and the first number tells clients about the loss.
-        assert_eq!(decode(&updates)[0].0, 200 - HISTORY as u32);
+        assert_eq!(decode(&updates)[0].0, 800 - HISTORY as u32);
     }
 
     #[test]

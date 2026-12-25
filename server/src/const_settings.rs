@@ -92,8 +92,8 @@ pub const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 /// makes clients ask for snapshots, which overload it more.
 pub const MAX_SNAPSHOT_BYTES_PER_UPDATE: usize = 2_000_000;
 
-/// The same limit for lost deltas that a worker sends again.
-pub const MAX_RESEND_BYTES_PER_UPDATE: usize = 2_000_000;
+/// The same limit for the merged updates of clients that missed some.
+pub const MAX_CATCH_UP_BYTES_PER_UPDATE: usize = 2_000_000;
 
 // ---------------------------------------------------------------------------
 // Cooldown Bitset  (derived from MAX_CONNECTIONS_PER_WORKER)
@@ -243,7 +243,7 @@ pub const QUIC_INITIAL_MAX_STREAMS_UNI: u64 = 100;
 ///   A round is typically 1-5 datagrams. dgram_send is best-effort: if a
 ///   client cannot keep up, the overflow is dropped, the client sees the gap
 ///   and asks for it later. The limit bounds the memory of a slow client to
-///   about 150 KB; the updates that can be sent again fit twice.
+///   about 150 KB.
 pub const QUIC_DGRAM_QUEUE_LEN: usize = 128;
 
 // ---------------------------------------------------------------------------

@@ -70,11 +70,11 @@ going out, purple is the master.
   - *Why*: no two threads ever write the same pixel.
 - **Updates.** Every 100 ms the master packs the changed pixels, 4 bytes each, into numbered datagrams. All workers send the same bytes.
   - *Why*: the work is done once, not once per worker or per client.
-- **Lost updates are sent again.** A client that sees a gap in the numbers asks for what it misses. The server keeps the last 64 updates.
-  - *Why*: datagrams can get lost, and a few hundred bytes repair that.
-- **Full canvas on demand.** A client gets the whole canvas when it joins, or if it misses more than those 64 updates.
-  - *Why*: it is hundreds of times bigger than an update.
-- **Repairs have a limit.** Per update, a worker starts at most 2 MB of full canvases and 2 MB of repeated updates. The others wait for the next one.
+- **Catching up.** A client that sees a gap in the numbers says what it has. The server merges everything since then into one list with the latest color of each pixel. It keeps the last 600 updates, one minute.
+  - *Why*: datagrams can get lost, and 1 or 2 KB usually repair that.
+- **Full canvas on demand.** A client gets the whole canvas when it joins, when it misses more than that minute, or when the merged list would be bigger.
+  - *Why*: it is often a hundred times bigger than a merged list.
+- **Repairs have a limit.** Per update, a worker starts at most 2 MB of full canvases and 2 MB of merged lists. The others wait for the next one.
   - *Why*: an overloaded server loses packets. Without a limit, repairing them would overload it more.
 - **A maximum number of clients.** `--max-clients N` sets how many each worker accepts. The server ignores everybody above that.
   - *Why*: a full server should turn new players away, not slow down everybody.

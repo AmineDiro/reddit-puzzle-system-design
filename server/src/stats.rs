@@ -96,8 +96,8 @@ counters! {
         tx_pool_exhausted,
         /// Snapshots started, one per client that needed one.
         snapshots_sent,
-        /// Lost deltas sent again.
-        deltas_resent,
+        /// Clients that missed updates and got them merged.
+        caught_up,
         /// First packets of clients that came when the worker was full.
         refused_packets,
     }
