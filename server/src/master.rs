@@ -1,7 +1,6 @@
 use crate::canvas::Canvas;
 use crate::const_settings::MASTER_BATCH_DRAIN;
 use crate::spsc::SpscRingBuffer;
-use crate::stats::MasterStats;
 use crate::updates::{Publisher, UpdateLog};
 use std::sync::Arc;
 
@@ -85,7 +84,6 @@ pub struct MasterCore {
     pub canvas: Canvas,
     publisher: Publisher,
     broadcast_interval_ms: u64,
-    stats: Arc<MasterStats>,
 }
 
 impl MasterCore {
@@ -94,14 +92,12 @@ impl MasterCore {
         canvas: Canvas,
         updates: Arc<UpdateLog>,
         broadcast_interval_ms: u64,
-        stats: Arc<MasterStats>,
     ) -> Self {
         Self {
             workers,
             canvas,
             publisher: Publisher::new(updates, broadcast_interval_ms),
             broadcast_interval_ms,
-            stats,
         }
     }
 
@@ -121,7 +117,6 @@ impl MasterCore {
                     if let Some(pixel) = worker_queue.pop() {
                         self.canvas
                             .set_pixel(pixel.x as usize, pixel.y as usize, pixel.color);
-                        self.stats.pixels_applied.inc();
                     } else {
                         break;
                     }
@@ -130,15 +125,7 @@ impl MasterCore {
 
             let now = crate::time::CLOCK.now_ms();
             if now.wrapping_sub(last_broadcast_time) >= broadcast_threshold_ms {
-                if let Some(len) = self.publisher.publish(&mut self.canvas) {
-                    self.stats.snapshots_encoded.inc();
-                    self.stats.snapshot_encoded_bytes.add(len as u64);
-                }
-
-                let interval = now - last_broadcast_time;
-                self.stats.publications.inc();
-                self.stats.publication_interval_ms_sum.add(interval);
-                self.stats.publication_interval_ms_max.raise_to(interval);
+                self.publisher.publish(&mut self.canvas);
                 last_broadcast_time = now;
             }
 

@@ -8,7 +8,7 @@ use crate::paint::{Outcome, PaintGate};
 use crate::spsc::SpscRingBuffer;
 use crate::stats::WorkerStats;
 use crate::transport::TransportState;
-use crate::updates::{Update, UpdateLog};
+use crate::updates::UpdateLog;
 #[cfg(target_os = "linux")]
 use io_uring::{IoUring, opcode, types};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -33,14 +33,11 @@ pub struct WorkerCore {
     framing: Framing,
     updates: Arc<UpdateLog>,
     last_version: u64,
-    /// Updates being broadcast; empty between turns.
-    news: Vec<Arc<Update>>,
     tx_items: Box<[TxItem]>,
     tx_free_indices: Vec<usize>,
     msghdr: Box<libc::msghdr>,
     /// Connections whose timer fired; empty between turns.
     expired: Vec<u32>,
-    last_broadcast_ms: Option<u64>,
     stats: Arc<WorkerStats>,
 }
 
@@ -142,22 +139,19 @@ fn count_enqueue(stats: &WorkerStats, result: quiche::Result<()>) {
 }
 
 /// Submit pending entries and sleep until a completion arrives, but no longer
-/// than `WORKER_MAX_WAIT_MS`. Returns the number of entries submitted.
+/// than `WORKER_MAX_WAIT_MS`.
 #[cfg(target_os = "linux")]
-fn submit_and_wait(ring: &IoUring) -> usize {
+fn submit_and_wait(ring: &IoUring) {
     let timeout = types::Timespec::new().nsec(WORKER_MAX_WAIT_MS * 1_000_000);
     let args = types::SubmitArgs::new().timespec(&timeout);
     match ring.submitter().submit_with_args(1, &args) {
-        Ok(submitted) => submitted,
+        Ok(_) => {}
         // Time is up, a signal, or completions to reap first: carry on.
         Err(e)
             if matches!(
                 e.raw_os_error(),
                 Some(libc::ETIME | libc::EINTR | libc::EBUSY)
-            ) =>
-        {
-            0
-        }
+            ) => {}
         Err(e) => panic!("io_uring wait failed: {e}"),
     }
 }
@@ -191,7 +185,6 @@ impl WorkerCore {
             framing: Framing::new(port),
             updates,
             last_version: 0,
-            news: Vec::new(),
             tx_items: tx_items.into_boxed_slice(),
             tx_free_indices,
             msghdr: Box::new(unsafe {
@@ -201,7 +194,6 @@ impl WorkerCore {
                 msghdr
             }),
             expired: Vec::new(),
-            last_broadcast_ms: None,
             stats,
         }
     }
@@ -304,27 +296,23 @@ impl WorkerCore {
 
     #[cfg(target_os = "linux")]
     fn handle_broadcast(&mut self) {
-        self.updates.since(self.last_version, &mut self.news);
-        let Some(latest) = self.news.last() else {
+        let news = self.updates.since(self.last_version);
+        let Some(latest) = news.last() else {
             return;
         };
         // After a long stall, the update with our snapshot may be gone.
-        let missed_some = self.news[0].version > self.last_version + 1;
+        let missed_some = news[0].version > self.last_version + 1;
         self.last_version = latest.version;
 
-        let now_ms = crate::time::CLOCK.now_ms();
-        if let Some(last_ms) = self.last_broadcast_ms.replace(now_ms) {
-            let interval = now_ms.saturating_sub(last_ms);
-            self.stats.broadcast_intervals.inc();
-            self.stats.broadcast_interval_ms_sum.add(interval);
-            self.stats.broadcast_interval_ms_max.raise_to(interval);
-        }
-
-        let mut news = std::mem::take(&mut self.news);
-        for update in news.drain(..) {
-            self.broadcast_deltas(&update);
+        for update in &news {
+            if !update.deltas.is_empty() {
+                self.transport.connections.broadcast(|session| {
+                    for datagram in update.deltas.datagrams() {
+                        count_enqueue(&self.stats, session.conn.dgram_send(datagram));
+                    }
+                });
+            }
             if let Some(heartbeat) = &update.heartbeat {
-                self.stats.heartbeats.inc();
                 self.transport.connections.broadcast(|session| {
                     count_enqueue(&self.stats, session.conn.dgram_send(heartbeat));
                 });
@@ -334,33 +322,11 @@ impl WorkerCore {
             if let Some(snapshot) = &update.snapshot {
                 let count = self.transport.offer_snapshot(snapshot);
                 self.stats.snapshots_sent.add(count);
-                let bytes = count * snapshot.len() as u64;
-                self.stats.snapshot_bytes_sent.add(bytes);
             }
         }
         if missed_some && !self.transport.awaiting_snapshot.is_empty() {
             self.updates.request_snapshot();
         }
-        self.news = news; // keep the allocation
-    }
-
-    #[cfg(target_os = "linux")]
-    fn broadcast_deltas(&mut self, update: &Update) {
-        let deltas = &update.deltas;
-        if deltas.is_empty() {
-            return;
-        }
-        self.stats.delta_broadcasts.inc();
-        self.stats.delta_broadcast_bytes.add(deltas.len() as u64);
-        self.stats
-            .delta_broadcast_updates
-            .add(deltas.updates() as u64);
-
-        self.transport.connections.broadcast(|session| {
-            for datagram in deltas.datagrams() {
-                count_enqueue(&self.stats, session.conn.dgram_send(datagram));
-            }
-        });
     }
 
     /// Handle the datagram in a receive buffer.
@@ -408,7 +374,7 @@ impl WorkerCore {
         )
         .build()
         .user_data(0);
-        Self::push_sqe(&self.stats, ring, &sqe);
+        Self::push_sqe(ring, &sqe);
     }
 
     /// Receive datagrams until the kernel ends the operation.
@@ -417,19 +383,17 @@ impl WorkerCore {
         let sqe = opcode::RecvMsgMulti::new(fd, self.msghdr.as_ref() as *const _, IO_URING_BGID)
             .build()
             .user_data(TAG_INCOMING_UDP);
-        Self::push_sqe(&self.stats, ring, &sqe);
+        Self::push_sqe(ring, &sqe);
     }
 
     /// Queue a submission entry, submitting the pending ones if there is no room.
     #[cfg(target_os = "linux")]
-    fn push_sqe(stats: &WorkerStats, ring: &mut IoUring, sqe: &io_uring::squeue::Entry) {
+    fn push_sqe(ring: &mut IoUring, sqe: &io_uring::squeue::Entry) {
         // SAFETY: entries only point into `buffer_slab`, `msghdr` and
         // `tx_items`, heap memory that outlives the ring and never moves. A TX
         // item is not reused before its completion.
         while unsafe { ring.submission().push(sqe) }.is_err() {
-            stats
-                .sqes_submitted
-                .add(ring.submit().expect("io_uring submission failed") as u64);
+            ring.submit().expect("io_uring submission failed");
         }
     }
 
@@ -440,7 +404,6 @@ impl WorkerCore {
     fn flush_outgoing(&mut self, ring: &mut IoUring, fd_types: types::Fd) -> usize {
         let mut sqes_added = 0;
         while let Some((slot, session)) = self.transport.connections.next_ready() {
-            self.stats.flush_visits.inc();
             session.snapshot.advance(&mut session.conn);
             loop {
                 let Some(idx) = self.tx_free_indices.pop() else {
@@ -451,7 +414,6 @@ impl WorkerCore {
                 let item = &mut self.tx_items[idx];
                 match session.conn.send(&mut item.buf) {
                     Ok((len, send_info)) => {
-                        self.stats.send_packets.inc();
                         let dest_addr = match send_info.to {
                             SocketAddr::V4(v4) => v4,
                             _ => {
@@ -476,13 +438,12 @@ impl WorkerCore {
                             .build()
                             .user_data(TAG_OUTGOING_UDP | ((idx as u64) << 8));
 
-                        Self::push_sqe(&self.stats, ring, &send_sqe);
+                        Self::push_sqe(ring, &send_sqe);
                         self.stats.udp_tx_packets.inc();
                         self.stats.udp_tx_bytes.add(len as u64);
                         sqes_added += 1;
                     }
                     Err(_e) => {
-                        self.stats.send_done.inc();
                         self.tx_free_indices.push(idx);
                         break;
                     }
@@ -500,7 +461,6 @@ impl WorkerCore {
         if now_ms - *last_timeout_ms >= CONN_TIMEOUT_THROTTLE_MS {
             let mut established = 0;
             for (slot, session) in self.transport.connections.iter_mut() {
-                self.stats.timeout_visits.inc();
                 if session.conn.timeout() == Some(Duration::ZERO) {
                     session.conn.on_timeout();
                     self.expired.push(slot);
@@ -581,9 +541,7 @@ impl WorkerCore {
         let mut pending_cqes: Vec<(u64, i32, u32)> = Vec::with_capacity(u16::MAX as usize);
 
         loop {
-            let submitted = submit_and_wait(&ring);
-            self.stats.wakeups.inc();
-            self.stats.sqes_submitted.add(submitted as u64);
+            submit_and_wait(&ring);
 
             // NOTE: handle evicting users from cooldown and cleans up current cooldown array
             self.handle_tick(&mut last_tick_sec);
@@ -596,9 +554,6 @@ impl WorkerCore {
                 ring.completion()
                     .map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())),
             );
-            let cqes_processed = pending_cqes.len() as u64;
-            self.stats.cqes.add(cqes_processed);
-            self.stats.cqes_per_wakeup_max.raise_to(cqes_processed);
 
             self.process_pending_cqes(&mut ring, fd_types, &pending_cqes);
 
@@ -608,7 +563,7 @@ impl WorkerCore {
             // We accept them in process_pending_cqes and send ACK from server here
             let sqes_added = self.flush_outgoing(&mut ring, fd_types);
 
-            if cqes_processed > 0 || sqes_added > 0 {
+            if !pending_cqes.is_empty() || sqes_added > 0 {
                 ring.submission().sync(); // Wake up kernel if SQEs pending
             }
 
@@ -659,7 +614,7 @@ mod linux_tests {
         let ring = IoUring::new(8).unwrap();
         let start = Instant::now();
         for _ in 0..5 {
-            assert_eq!(submit_and_wait(&ring), 0);
+            submit_and_wait(&ring);
         }
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(5 * WORKER_MAX_WAIT_MS as u64));

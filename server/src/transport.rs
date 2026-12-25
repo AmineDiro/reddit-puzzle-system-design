@@ -6,7 +6,7 @@ use crate::const_settings::{
     QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
 use crate::master::PixelWrite;
-use quiche::{Connection, RecvInfo};
+use quiche::RecvInfo;
 use rand::Rng;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -212,7 +212,7 @@ mod tests {
     }
 
     /// Complete a handshake in memory with a client using `cid_len`-byte ids.
-    fn connect(server: &mut TransportState, port: u16, cid_len: usize) -> Connection {
+    fn connect(server: &mut TransportState, port: u16, cid_len: usize) -> quiche::Connection {
         let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
         config
             .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
@@ -235,7 +235,7 @@ mod tests {
 
     fn exchange(
         server: &mut TransportState,
-        conn: &mut Connection,
+        conn: &mut quiche::Connection,
         client: SocketAddr,
         server_addr: SocketAddr,
         mut lost: impl FnMut() -> bool,
@@ -323,7 +323,7 @@ mod tests {
         let mut replica = vec![0; CANVAS_SIZE];
         let mut tracker: Tracker<Vec<(u32, u8)>> = Tracker::new(0);
         let (mut streams, mut snapshots, mut losses) = (HashMap::new(), 0, 0);
-        let (mut seen, mut updates, mut buf) = (1, Vec::new(), vec![0; 65_536]);
+        let (mut seen, mut buf) = (1, vec![0; 65_536]);
 
         // Paint for 100 rounds, then let the client catch up. Tracker time
         // runs faster than real time, which QUIC needs for its own timers.
@@ -342,8 +342,7 @@ mod tests {
                 log.request_snapshot();
             }
             publisher.publish(&mut canvas);
-            log.since(seen, &mut updates);
-            for update in updates.drain(..) {
+            for update in log.since(seen) {
                 seen = update.version;
                 let session = server.connections.get_mut(0).unwrap();
                 for datagram in update
@@ -378,7 +377,7 @@ mod tests {
                 }
             }
 
-            let mut apply = |entries: Vec<(u32, u8)>, replica: &mut Vec<u8>| {
+            let apply = |entries: Vec<(u32, u8)>, replica: &mut Vec<u8>| {
                 entries
                     .iter()
                     .for_each(|&(i, color)| replica[i as usize] = color)

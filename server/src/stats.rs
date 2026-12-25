@@ -38,13 +38,6 @@ impl Counter {
     }
 
     #[inline(always)]
-    pub fn raise_to(&self, n: u64) {
-        if n > self.get() {
-            self.set(n);
-        }
-    }
-
-    #[inline(always)]
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
@@ -96,18 +89,6 @@ counters! {
         dgram_enqueue_too_large,
         /// Datagram enqueue refused for any other reason (e.g. handshaking).
         dgram_enqueue_other_error,
-        /// `conn.send()` calls that produced a packet.
-        send_packets,
-        /// `conn.send()` calls that had nothing to send.
-        send_done,
-        flush_visits,
-        timeout_visits,
-        sqes_submitted,
-        cqes,
-        /// Returns from the blocking io_uring wait.
-        wakeups,
-        /// Lifetime maximum of CQEs handled in one wakeup.
-        cqes_per_wakeup_max,
         /// Receives that failed because no buffer was provided (ENOBUFS).
         rx_buffers_exhausted,
         rx_errors,
@@ -115,48 +96,21 @@ counters! {
         tx_pool_exhausted,
         /// Snapshots started, one per client that needed one.
         snapshots_sent,
-        snapshot_bytes_sent,
-        heartbeats,
-        delta_broadcasts,
-        /// Size of delta broadcasts, counted once per broadcast.
-        delta_broadcast_bytes,
-        delta_broadcast_updates,
-        /// Sum of the time between consecutive publications seen, in ms.
-        broadcast_interval_ms_sum,
-        /// Number of intervals in `broadcast_interval_ms_sum`.
-        broadcast_intervals,
-        /// Lifetime maximum interval, in ms.
-        broadcast_interval_ms_max,
     }
 }
 
-counters! {
-    /// Counters owned by the master thread.
-    MasterStats {
-        pixels_applied,
-        publications,
-        publication_interval_ms_sum,
-        publication_interval_ms_max,
-        snapshots_encoded,
-        snapshot_encoded_bytes,
-    }
-}
-
-/// Appends counters to `workers.csv` and `master.csv` once per second.
+/// Appends counters to `workers.csv` once per second.
 pub fn spawn_exporter(
     dir: &Path,
     workers: Vec<(Arc<WorkerStats>, Arc<SpscRingBuffer<PixelWrite>>)>,
-    master: Arc<MasterStats>,
 ) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut worker_csv = BufWriter::new(File::create(dir.join("workers.csv"))?);
-    let mut master_csv = BufWriter::new(File::create(dir.join("master.csv"))?);
     writeln!(
         worker_csv,
         "timestamp_ms,worker,spsc_occupancy,{}",
         WorkerStats::NAMES.join(",")
     )?;
-    writeln!(master_csv, "timestamp_ms,{}", MasterStats::NAMES.join(","))?;
 
     std::thread::Builder::new()
         .name("stats".into())
@@ -168,9 +122,7 @@ pub fn spawn_exporter(
                         let values = join(&stats.values());
                         writeln!(worker_csv, "{now},{id},{},{values}", queue.len())?;
                     }
-                    writeln!(master_csv, "{now},{}", join(&master.values()))?;
-                    worker_csv.flush()?;
-                    master_csv.flush()
+                    worker_csv.flush()
                 };
                 if let Err(e) = { row }() {
                     eprintln!("stats exporter stopped: {e}");
@@ -203,8 +155,7 @@ mod tests {
     fn counters_line_up_with_their_names() {
         let stats = WorkerStats::default();
         stats.established.set(7);
-        stats.broadcast_interval_ms_max.raise_to(9);
-        stats.broadcast_interval_ms_max.raise_to(3);
+        stats.snapshots_sent.set(9);
 
         let values = stats.values();
         assert_eq!(values.len(), WorkerStats::NAMES.len());

@@ -3,33 +3,28 @@
 use crate::const_settings::BROADCAST_CHUNK_SIZE;
 use protocol::{ENTRY_LEN, HEADER_LEN};
 
-/// Entries in a full datagram.
-const ENTRIES: usize = (BROADCAST_CHUNK_SIZE - HEADER_LEN) / ENTRY_LEN;
-const DATAGRAM_LEN: usize = HEADER_LEN + ENTRIES * ENTRY_LEN;
+/// A full datagram: the header and as many whole entries as fit.
+const DATAGRAM_LEN: usize =
+    HEADER_LEN + (BROADCAST_CHUNK_SIZE - HEADER_LEN) / ENTRY_LEN * ENTRY_LEN;
 
 /// Datagrams back to back. All but the last one have the same length.
-#[derive(Default)]
 pub struct Deltas {
     bytes: Vec<u8>,
-    updates: usize,
 }
 
 impl Deltas {
-    /// Replace the contents with `changes`, numbered from `first` on. Returns
-    /// the number after the last datagram.
-    pub fn encode(&mut self, first: u32, changes: impl Iterator<Item = (u32, u8)>) -> u32 {
-        self.bytes.clear();
-        self.updates = 0;
-        let mut next = first;
+    /// Encode `changes`, numbered from `next` on. Also returns the number
+    /// after the last datagram.
+    pub fn encode(mut next: u32, changes: impl Iterator<Item = (u32, u8)>) -> (Self, u32) {
+        let mut bytes = Vec::new();
         for (index, color) in changes {
-            if self.updates.is_multiple_of(ENTRIES) {
-                self.bytes.extend_from_slice(&protocol::delta_header(next));
+            if bytes.len().is_multiple_of(DATAGRAM_LEN) {
+                bytes.extend_from_slice(&protocol::delta_header(next));
                 next = next.wrapping_add(1);
             }
-            protocol::write_entry(index, color, &mut self.bytes);
-            self.updates += 1;
+            protocol::write_entry(index, color, &mut bytes);
         }
-        next
+        (Self { bytes }, next)
     }
 
     pub fn datagrams(&self) -> impl Iterator<Item = &[u8]> {
@@ -38,15 +33,6 @@ impl Deltas {
 
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
-    }
-
-    /// Total size of the datagrams.
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    pub fn updates(&self) -> usize {
-        self.updates
     }
 }
 
@@ -59,8 +45,7 @@ mod tests {
     fn datagrams_are_numbered_and_fit() {
         for count in [0, 1, 286, 287, 5_000] {
             let changes: Vec<(u32, u8)> = (0..count).map(|i| (i * 7, i as u8)).collect();
-            let mut deltas = Deltas::default();
-            let next = deltas.encode(100, changes.iter().copied());
+            let (deltas, next) = Deltas::encode(100, changes.iter().copied());
             let (mut decoded, mut expected) = (Vec::new(), 100);
             for datagram in deltas.datagrams() {
                 assert!(datagram.len() <= BROADCAST_CHUNK_SIZE);
@@ -72,7 +57,6 @@ mod tests {
                 decoded.extend(protocol::read_entries(entries));
             }
             assert_eq!((decoded, expected), (changes, next));
-            assert_eq!(deltas.updates(), count as usize);
         }
     }
 }

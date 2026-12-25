@@ -3,7 +3,7 @@ use server::config::{Config, USAGE};
 use server::const_settings::{SERVER_PORT, print_mem_footprint};
 use server::master::{MasterCore, PixelWrite};
 use server::spsc::SpscRingBuffer;
-use server::stats::{self, MasterStats, WorkerStats};
+use server::stats::{self, WorkerStats};
 use server::time::CLOCK;
 use server::updates::UpdateLog;
 use server::worker::WorkerCore;
@@ -102,19 +102,11 @@ fn main() {
 
     // Initialize Master
     let canvas = Canvas::new();
-    let master_stats = Arc::new(MasterStats::default());
-    let master = MasterCore::new(
-        worker_queues,
-        canvas,
-        updates,
-        config.broadcast_interval_ms,
-        master_stats.clone(),
-    );
+    let master = MasterCore::new(worker_queues, canvas, updates, config.broadcast_interval_ms);
 
     // Spawned before the main thread is pinned, so it does not share its core.
     if let Some(dir) = config.stats_dir {
-        stats::spawn_exporter(&dir, worker_stats, master_stats)
-            .expect("Failed to start stats exporter");
+        stats::spawn_exporter(&dir, worker_stats).expect("Failed to start stats exporter");
     }
 
     // Spawn Workers

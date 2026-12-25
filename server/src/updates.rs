@@ -37,15 +37,18 @@ pub struct UpdateLog {
 }
 
 impl UpdateLog {
-    /// Append the updates after version `seen` to `out`. Takes the lock only
-    /// if there are any.
+    /// The updates after version `seen`. Takes the lock only if there are any.
     #[inline]
-    pub fn since(&self, seen: u64, out: &mut Vec<Arc<Update>>) {
+    pub fn since(&self, seen: u64) -> Vec<Arc<Update>> {
         if self.version.load(Ordering::Acquire) == seen {
-            return;
+            return Vec::new();
         }
         let recent = self.recent.lock().unwrap();
-        out.extend(recent.iter().filter(|u| u.version > seen).cloned());
+        recent
+            .iter()
+            .filter(|u| u.version > seen)
+            .cloned()
+            .collect()
     }
 
     /// Ask for a snapshot in an update published after this call.
@@ -91,13 +94,11 @@ impl Publisher {
         }
     }
 
-    /// Publish what changed since the last call. Returns the size of the
-    /// snapshot if somebody asked for one.
-    pub fn publish(&mut self, canvas: &mut Canvas) -> Option<usize> {
+    /// Publish what changed since the last call.
+    pub fn publish(&mut self, canvas: &mut Canvas) {
         self.version += 1;
-        let mut deltas = Deltas::default();
-        self.next_sequence = deltas.encode(self.next_sequence, canvas.take_changes());
-        let next = self.next_sequence;
+        let (deltas, next) = Deltas::encode(self.next_sequence, canvas.take_changes());
+        self.next_sequence = next;
         self.quiet = if deltas.is_empty() { self.quiet + 1 } else { 0 };
         let [first, every] = self.heartbeats;
         let heartbeat = self.quiet == first || (self.quiet > 0 && self.quiet.is_multiple_of(every));
@@ -112,14 +113,12 @@ impl Publisher {
                 .chain(self.runs[..len].iter().copied());
             Arc::from_iter(bytes)
         });
-        let len = snapshot.as_ref().map(|bytes: &Arc<[u8]>| bytes.len());
         self.log.push(Update {
             version: self.version,
             deltas,
             heartbeat: heartbeat.then(|| protocol::heartbeat(next)),
             snapshot,
         });
-        len
     }
 }
 
@@ -132,12 +131,6 @@ mod tests {
         let log = Arc::new(UpdateLog::default());
         let publisher = Publisher::new(log.clone(), 100);
         (Canvas::new(), log, publisher)
-    }
-
-    fn since(log: &UpdateLog, seen: u64) -> Vec<Arc<Update>> {
-        let mut updates = Vec::new();
-        log.since(seen, &mut updates);
-        updates
     }
 
     /// The numbers and entries in the deltas of `updates`.
@@ -155,34 +148,34 @@ mod tests {
     #[test]
     fn updates_are_numbered_across_publications() {
         let (mut canvas, log, mut publisher) = setup();
-        assert!(since(&log, 0).is_empty());
+        assert!(log.since(0).is_empty());
         for color in 1..=3 {
             canvas.set_pixel(0, 0, color);
             publisher.publish(&mut canvas);
         }
         publisher.publish(&mut canvas); // nothing changed
-        let updates = since(&log, 1);
+        let updates = log.since(1);
         assert_eq!(
             updates.iter().map(|u| u.version).collect::<Vec<_>>(),
             [2, 3, 4]
         );
         assert_eq!(decode(&updates), [(1, vec![(0, 2)]), (2, vec![(0, 3)])]);
-        assert!(since(&log, 4).is_empty());
+        assert!(log.since(4).is_empty());
     }
 
     #[test]
     fn snapshots_come_on_demand_and_match_the_canvas() {
         let (mut canvas, log, mut publisher) = setup();
         canvas.set_pixel(10, 10, 255);
-        assert_eq!(publisher.publish(&mut canvas), None);
+        publisher.publish(&mut canvas);
         canvas.set_pixel(11, 10, 254);
         log.request_snapshot();
         log.request_snapshot();
-        let size = publisher.publish(&mut canvas).unwrap();
-        assert_eq!(publisher.publish(&mut canvas), None);
-        let updates = since(&log, 1);
+        publisher.publish(&mut canvas);
+        publisher.publish(&mut canvas);
+        let updates = log.since(1);
+        assert!(updates[1].snapshot.is_none());
         let snapshot = updates[0].snapshot.as_ref().unwrap();
-        assert_eq!(snapshot.len(), size);
         let (next, runs) = snapshot.split_at(4);
         assert_eq!(next, [2, 0, 0, 0]); // deltas 0 and 1 are included
         let mut decoded = vec![9; CANVAS_SIZE];
@@ -198,7 +191,7 @@ mod tests {
         for _ in 0..HISTORY - 1 {
             publisher.publish(&mut canvas);
         }
-        let updates = since(&log, 1);
+        let updates = log.since(1);
         let beats: Vec<_> = updates.iter().filter(|u| u.heartbeat.is_some()).collect();
         assert_eq!(beats[0].version, 1 + 10);
         assert_eq!(beats[0].heartbeat, Some(protocol::heartbeat(1)));
@@ -212,7 +205,7 @@ mod tests {
             canvas.set_pixel(i, 0, 1);
             publisher.publish(&mut canvas);
         }
-        let updates = since(&log, 3);
+        let updates = log.since(3);
         assert_eq!(updates.len(), HISTORY);
         assert_eq!(updates.last().unwrap().version, 200);
         // The gap between 2 and the first number tells clients about the loss.
@@ -227,7 +220,7 @@ mod tests {
                 scope.spawn(|| {
                     let (mut seen, mut last_color) = (0, 0);
                     while last_color < 200 {
-                        let updates = since(&log, seen);
+                        let updates = log.since(seen);
                         for (_, entries) in decode(&updates) {
                             assert!(entries[0].1 > last_color);
                             last_color = entries[0].1;
