@@ -292,28 +292,39 @@ impl WorkerCore {
     }
 
     #[cfg(target_os = "linux")]
-    fn handle_broadcast(&mut self) {
+    fn handle_broadcast(&mut self, ring: &mut IoUring, fd_types: types::Fd) {
         let news = self.updates.since(self.last_version);
         let Some(latest) = news.last() else {
             return;
         };
         self.last_version = latest.version;
 
+        let datagrams: Vec<&[u8]> = news
+            .iter()
+            .flat_map(|u| {
+                u.deltas
+                    .datagrams()
+                    .chain(u.heartbeat.as_ref().map(|h| &h[..]))
+            })
+            .collect();
+        if !datagrams.is_empty() {
+            // Queue and send in one visit, while the CPU has the connection in
+            // its cache.
+            for slot in 0..self.transport.connections.slots() {
+                let Some(session) = self.transport.connections.get_mut(slot) else {
+                    continue;
+                };
+                for datagram in &datagrams {
+                    count_enqueue(&self.stats, session.conn.dgram_send(datagram));
+                }
+                if !self.send_packets(ring, fd_types, slot) {
+                    self.transport.connections.mark_ready(slot);
+                }
+            }
+        }
         for update in &news {
-            if !update.deltas.is_empty() {
-                self.transport.connections.broadcast(|session| {
-                    for datagram in update.deltas.datagrams() {
-                        count_enqueue(&self.stats, session.conn.dgram_send(datagram));
-                    }
-                });
-            }
-            if let Some(heartbeat) = &update.heartbeat {
-                self.transport.connections.broadcast(|session| {
-                    count_enqueue(&self.stats, session.conn.dgram_send(heartbeat));
-                });
-            }
-            // It contains the deltas so far; everything later is still queued
-            // for every connection. So a client can always continue from it.
+            // It contains the deltas so far; everything later reaches every
+            // connection as well. So a client can always continue from it.
             if let Some(snapshot) = &update.snapshot {
                 let count = self.transport.offer_snapshot(snapshot);
                 self.stats.snapshots_sent.add(count);
@@ -401,59 +412,69 @@ impl WorkerCore {
     /// by congestion control comes back with the next acknowledgement or
     /// timeout; whoever finds no free TX slot stays first in the queue.
     #[cfg(target_os = "linux")]
-    fn flush_outgoing(&mut self, ring: &mut IoUring, fd_types: types::Fd) -> usize {
-        let mut sqes_added = 0;
-        while let Some((slot, session)) = self.transport.connections.next_ready() {
-            session.snapshot.advance(&mut session.conn);
-            loop {
-                let Some(idx) = self.tx_free_indices.pop() else {
-                    self.stats.tx_pool_exhausted.inc();
-                    self.transport.connections.not_done(slot);
-                    return sqes_added;
-                };
-                let item = &mut self.tx_items[idx];
-                match session.conn.send(&mut item.buf) {
-                    Ok((len, send_info)) => {
-                        let dest_addr = match send_info.to {
-                            SocketAddr::V4(v4) => v4,
-                            _ => {
-                                self.tx_free_indices.push(idx);
-                                continue;
-                            }
-                        };
-
-                        item.addr.sin_family = libc::AF_INET as u16;
-                        item.addr.sin_port = dest_addr.port().to_be();
-                        item.addr.sin_addr.s_addr = u32::from(dest_addr.ip().clone()).to_be();
-
-                        item.iov.iov_base = item.buf.as_mut_ptr() as *mut _;
-                        item.iov.iov_len = len as _;
-
-                        item.msghdr.msg_name = &mut item.addr as *mut _ as *mut _;
-                        item.msghdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
-                        item.msghdr.msg_iov = &mut item.iov;
-                        item.msghdr.msg_iovlen = 1;
-
-                        let send_sqe = opcode::SendMsg::new(fd_types, &item.msghdr)
-                            .build()
-                            .user_data(TAG_OUTGOING_UDP | ((idx as u64) << 8));
-
-                        Self::push_sqe(ring, &send_sqe);
-                        self.stats.udp_tx_packets.inc();
-                        self.stats.udp_tx_bytes.add(len as u64);
-                        sqes_added += 1;
-                    }
-                    Err(_e) => {
-                        self.tx_free_indices.push(idx);
-                        break;
-                    }
-                }
-            }
-            if self.transport.connections.served(slot) {
-                self.gate.forget(slot);
+    fn flush_outgoing(&mut self, ring: &mut IoUring, fd_types: types::Fd) {
+        while let Some(slot) = self.transport.connections.next_ready() {
+            if !self.send_packets(ring, fd_types, slot) {
+                self.transport.connections.not_done(slot);
+                return;
             }
         }
-        sqes_added
+    }
+
+    /// Send everything one connection has to send. Returns false if the TX
+    /// slots ran out before that.
+    #[cfg(target_os = "linux")]
+    fn send_packets(&mut self, ring: &mut IoUring, fd_types: types::Fd, slot: u32) -> bool {
+        let Some(session) = self.transport.connections.get_mut(slot) else {
+            return true;
+        };
+        session.snapshot.advance(&mut session.conn);
+        loop {
+            let Some(idx) = self.tx_free_indices.pop() else {
+                self.stats.tx_pool_exhausted.inc();
+                return false;
+            };
+            let item = &mut self.tx_items[idx];
+            match session.conn.send(&mut item.buf) {
+                Ok((len, send_info)) => {
+                    let dest_addr = match send_info.to {
+                        SocketAddr::V4(v4) => v4,
+                        _ => {
+                            self.tx_free_indices.push(idx);
+                            continue;
+                        }
+                    };
+
+                    item.addr.sin_family = libc::AF_INET as u16;
+                    item.addr.sin_port = dest_addr.port().to_be();
+                    item.addr.sin_addr.s_addr = u32::from(dest_addr.ip().clone()).to_be();
+
+                    item.iov.iov_base = item.buf.as_mut_ptr() as *mut _;
+                    item.iov.iov_len = len as _;
+
+                    item.msghdr.msg_name = &mut item.addr as *mut _ as *mut _;
+                    item.msghdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
+                    item.msghdr.msg_iov = &mut item.iov;
+                    item.msghdr.msg_iovlen = 1;
+
+                    let send_sqe = opcode::SendMsg::new(fd_types, &item.msghdr)
+                        .build()
+                        .user_data(TAG_OUTGOING_UDP | ((idx as u64) << 8));
+
+                    Self::push_sqe(ring, &send_sqe);
+                    self.stats.udp_tx_packets.inc();
+                    self.stats.udp_tx_bytes.add(len as u64);
+                }
+                Err(_e) => {
+                    self.tx_free_indices.push(idx);
+                    break;
+                }
+            }
+        }
+        if self.transport.connections.served(slot) {
+            self.gate.forget(slot);
+        }
+        true
     }
 
     #[cfg(target_os = "linux")]
@@ -533,7 +554,7 @@ impl WorkerCore {
 
             // NOTE: handle evicting users from cooldown and cleans up current cooldown array
             self.handle_tick(&mut last_tick);
-            self.handle_broadcast();
+            self.handle_broadcast(&mut ring, fd_types);
 
             // Every completion owns a receive buffer or a TX slot: dropping one
             // would leak it.
@@ -549,12 +570,7 @@ impl WorkerCore {
             // we first broadcast to all *established* connections, then we flush the pending sqes.
             // new connections accepted (but not yet established) will not receive the broadcast.
             // We accept them in process_pending_cqes and send ACK from server here
-            let sqes_added = self.flush_outgoing(&mut ring, fd_types);
-
-            if !pending_cqes.is_empty() || sqes_added > 0 {
-                ring.submission().sync(); // Wake up kernel if SQEs pending
-            }
-
+            self.flush_outgoing(&mut ring, fd_types);
             self.maintain_connections(&mut last_check);
         }
     }

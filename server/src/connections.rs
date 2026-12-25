@@ -118,27 +118,20 @@ impl Connections {
         }
     }
 
-    /// Queue data on every connection and mark them all ready.
-    pub fn broadcast(&mut self, mut enqueue: impl FnMut(&mut Session)) {
-        for (slot, session) in self.slots.iter_mut().enumerate() {
-            let Some(session) = session else { continue };
-            enqueue(session);
-            if !std::mem::replace(&mut session.queued, true) {
-                self.ready.push_back(slot as u32);
-            }
-        }
+    /// All user ids are below this.
+    pub fn slots(&self) -> u32 {
+        self.slots.len() as u32
     }
 
     /// The next connection to serve. It leaves the queue.
     #[inline]
-    pub fn next_ready(&mut self) -> Option<(u32, &mut Session)> {
+    pub fn next_ready(&mut self) -> Option<u32> {
         while let Some(slot) = self.ready.pop_front() {
             // It may be gone, and its slot may even have a new user.
-            let session = self.slots[slot as usize].as_ref();
-            if session.is_some_and(|session| session.queued) {
-                let session = self.slots[slot as usize].as_mut().unwrap();
-                session.queued = false;
-                return Some((slot, session));
+            if let Some(session) = self.get_mut(slot)
+                && std::mem::take(&mut session.queued)
+            {
+                return Some(slot);
             }
         }
         None
@@ -244,9 +237,8 @@ mod tests {
         for n in 0..4 {
             table.insert(connection(), [cid(2 * n), cid(2 * n + 1)]);
         }
-        let drain = |table: &mut Connections| {
-            std::iter::from_fn(|| table.next_ready().map(|(slot, _)| slot)).collect::<Vec<_>>()
-        };
+        let drain =
+            |table: &mut Connections| std::iter::from_fn(|| table.next_ready()).collect::<Vec<_>>();
         for slot in [2, 0, 2, 9] {
             table.mark_ready(slot);
         }
@@ -254,8 +246,10 @@ mod tests {
         assert_eq!(drain(&mut table), []);
 
         table.mark_ready(3);
-        table.broadcast(|_| {});
-        assert_eq!(table.next_ready().unwrap().0, 3);
+        for slot in 0..table.slots() {
+            table.mark_ready(slot);
+        }
+        assert_eq!(table.next_ready(), Some(3));
         table.not_done(3);
         table.remove(1);
         assert_eq!(drain(&mut table), [3, 0, 2]);
@@ -281,7 +275,7 @@ mod tests {
         assert!(table.next_ready().is_none());
         std::thread::sleep(resend_at - Instant::now());
         table.run_timers(Instant::now());
-        assert_eq!(table.next_ready().unwrap().0, slot);
+        assert_eq!(table.next_ready(), Some(slot));
     }
 
     #[test]
