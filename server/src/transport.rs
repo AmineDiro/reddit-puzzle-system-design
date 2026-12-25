@@ -1,3 +1,4 @@
+use crate::cid::Cid;
 use crate::const_settings::{
     DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS,
     QUIC_INITIAL_MAX_DATA, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
@@ -16,16 +17,11 @@ pub struct PixelDatagram {
     pub color: u8,
 }
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
-pub struct SourceConnectionId(pub Vec<u8>);
-
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
-pub struct DestinationConnectionId(pub Vec<u8>);
-
 pub struct TransportState {
     // Map of QUIC Source Connection ID -> Active Connection (Thread local)
-    pub connections: FxHashMap<SourceConnectionId, (u32, Connection, DestinationConnectionId)>,
-    pub cid_map: FxHashMap<DestinationConnectionId, SourceConnectionId>,
+    pub connections: FxHashMap<Cid, (u32, Connection, Cid)>,
+    /// The id a client chose for its first packets -> the id we gave it.
+    pub cid_map: FxHashMap<Cid, Cid>,
     pub free_user_ids: Vec<u32>,
 
     // Quiche backend config
@@ -94,8 +90,8 @@ impl TransportState {
 
     pub fn accept_connection(
         &mut self,
-        scid: &[u8],
-        dcid: &[u8],
+        scid: Cid,
+        dcid: Cid,
         odcid: Option<&[u8]>,
         local: SocketAddr,
         peer: SocketAddr,
@@ -108,7 +104,7 @@ impl TransportState {
             return Err(quiche::Error::Done);
         }
 
-        let scid_val = quiche::ConnectionId::from_ref(scid);
+        let scid_val = quiche::ConnectionId::from_ref(scid.as_slice());
         let odcid_val = odcid.map(quiche::ConnectionId::from_ref);
         let conn = quiche::accept(&scid_val, odcid_val.as_ref(), local, peer, &mut self.config)?;
 
@@ -120,10 +116,7 @@ impl TransportState {
             scid_val, user_id
         );
 
-        self.connections.insert(
-            SourceConnectionId(scid.to_vec()),
-            (user_id, conn, DestinationConnectionId(dcid.to_vec())),
-        );
+        self.connections.insert(scid, (user_id, conn, dcid));
         Ok(())
     }
 
@@ -133,11 +126,9 @@ impl TransportState {
         ty: quiche::Type,
         local: SocketAddr,
         peer: SocketAddr,
-    ) -> Option<SourceConnectionId> {
-        let process_id = self
-            .cid_map
-            .get(&DestinationConnectionId(dcid.to_vec()))
-            .map_or_else(|| SourceConnectionId(dcid.to_vec()), |id| id.clone());
+    ) -> Option<Cid> {
+        let dcid = Cid::new(dcid)?;
+        let process_id = *self.cid_map.get(&dcid).unwrap_or(&dcid);
 
         if self.connections.contains_key(&process_id) {
             return Some(process_id);
@@ -150,13 +141,12 @@ impl TransportState {
         // else new connection has arrived, accept it
         let mut scid = [0; quiche::MAX_CONN_ID_LEN];
         rand::thread_rng().fill(&mut scid);
+        let scid = Cid::new(&scid)?;
 
-        match self.accept_connection(&scid[..], dcid, None, local, peer) {
+        match self.accept_connection(scid, dcid, None, local, peer) {
             Ok(_) => {
-                let source_cid = SourceConnectionId(scid.to_vec());
-                self.cid_map
-                    .insert(DestinationConnectionId(dcid.to_vec()), source_cid.clone());
-                Some(source_cid)
+                self.cid_map.insert(dcid, scid);
+                Some(scid)
             }
             Err(_e) => {
                 #[cfg(feature = "debug-logs")]
@@ -238,7 +228,7 @@ impl TransportState {
             if conn.is_closed() {
                 forget(*id);
                 freed_ids.push(*id);
-                freed_dcids.push(dcid.clone());
+                freed_dcids.push(*dcid);
                 false
             } else {
                 true
