@@ -3,7 +3,6 @@ use crate::const_settings::MASTER_BATCH_DRAIN;
 use crate::spsc::SpscRingBuffer;
 use crate::stats::MasterStats;
 use crate::updates::{Publisher, UpdateLog};
-use protocol::Encoding;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -94,14 +93,13 @@ impl MasterCore {
         workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
         canvas: Canvas,
         updates: Arc<UpdateLog>,
-        encoding: Encoding,
         broadcast_interval_ms: u64,
         stats: Arc<MasterStats>,
     ) -> Self {
         Self {
             workers,
             canvas,
-            publisher: Publisher::new(updates, encoding, broadcast_interval_ms),
+            publisher: Publisher::new(updates, broadcast_interval_ms),
             broadcast_interval_ms,
             stats,
         }

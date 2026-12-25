@@ -429,18 +429,14 @@ impl Engine {
                 continue;
             };
             match protocol::parse(&datagram) {
-                Some(Message::Delta {
-                    sequence,
-                    encoding,
-                    entries,
-                }) => {
+                Some(Message::Delta { sequence, entries }) => {
                     sync.tracker.delta(now_us / 1000, sequence, (), |()| {});
                     if user.validated {
-                        let count = entries.len() / encoding.entry_size();
+                        let count = entries.len() / protocol::ENTRY_LEN;
                         metrics.rx_updates.add(count as u64);
                         let pending = &mut user.pending;
                         if !pending.is_none()
-                            && encoding.read(entries).any(|entry| pending.matches(entry))
+                            && protocol::read_entries(entries).any(|entry| pending.matches(entry))
                         {
                             metrics.record_latency(pending.take(now_us));
                         }
@@ -714,8 +710,8 @@ mod tests {
             World::new("--clients 10 --validate-clients 10 --pixels fixed --max-pixel-wait 50");
         world.run(MS * 200);
         assert!(world.metrics.tx_pixels.get() > 0);
-        let mut delta = protocol::delta_header(protocol::Encoding::Compact, 0).to_vec();
-        protocol::Encoding::Compact.write(200 * 1000 + 100, 255, &mut delta);
+        let mut delta = protocol::delta_header(0).to_vec();
+        protocol::write_entry(200 * 1000 + 100, 255, &mut delta);
         world.server.broadcast(&delta);
         world.run(MS * 5);
         assert_eq!(world.metrics.rx_datagrams.get(), 10);
@@ -737,10 +733,9 @@ mod tests {
             (10, 10, 0)
         );
 
-        let encoding = protocol::Encoding::Compact;
         let delta = |sequence| {
-            let mut delta = protocol::delta_header(encoding, sequence).to_vec();
-            encoding.write(7, 200, &mut delta);
+            let mut delta = protocol::delta_header(sequence).to_vec();
+            protocol::write_entry(7, 200, &mut delta);
             delta
         };
         world.server.broadcast(&delta(0));

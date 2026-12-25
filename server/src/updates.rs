@@ -7,7 +7,6 @@ use crate::canvas::Canvas;
 use crate::const_settings::{CANVAS_SIZE, FIRST_HEARTBEAT_MS, HEARTBEAT_INTERVAL_MS};
 use crate::delta::Deltas;
 use crate::master::rle_compress;
-use protocol::Encoding;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,7 +68,6 @@ impl UpdateLog {
 /// The master's side of an `UpdateLog`.
 pub struct Publisher {
     log: Arc<UpdateLog>,
-    encoding: Encoding,
     version: u64,
     next_sequence: u32,
     /// Publications since something changed.
@@ -81,10 +79,9 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    pub fn new(log: Arc<UpdateLog>, encoding: Encoding, interval_ms: u64) -> Self {
+    pub fn new(log: Arc<UpdateLog>, interval_ms: u64) -> Self {
         Self {
             log,
-            encoding,
             version: 0,
             next_sequence: 0,
             quiet: 0,
@@ -99,8 +96,7 @@ impl Publisher {
     pub fn publish(&mut self, canvas: &mut Canvas) -> Option<usize> {
         self.version += 1;
         let mut deltas = Deltas::default();
-        self.next_sequence =
-            deltas.encode(self.encoding, self.next_sequence, canvas.take_changes());
+        self.next_sequence = deltas.encode(self.next_sequence, canvas.take_changes());
         let next = self.next_sequence;
         self.quiet = if deltas.is_empty() { self.quiet + 1 } else { 0 };
         let [first, every] = self.heartbeats;
@@ -134,7 +130,7 @@ mod tests {
 
     fn setup() -> (Canvas, Arc<UpdateLog>, Publisher) {
         let log = Arc::new(UpdateLog::default());
-        let publisher = Publisher::new(log.clone(), Encoding::Compact, 100);
+        let publisher = Publisher::new(log.clone(), 100);
         (Canvas::new(), log, publisher)
     }
 
@@ -148,11 +144,9 @@ mod tests {
     fn decode(updates: &[Arc<Update>]) -> Vec<(u32, Vec<(u32, u8)>)> {
         let datagrams = updates.iter().flat_map(|u| u.deltas.datagrams());
         let decode = |datagram| match protocol::parse(datagram) {
-            Some(Message::Delta {
-                sequence,
-                encoding,
-                entries,
-            }) => (sequence, encoding.read(entries).collect()),
+            Some(Message::Delta { sequence, entries }) => {
+                (sequence, protocol::read_entries(entries).collect())
+            }
             _ => panic!("not a delta"),
         };
         datagrams.map(decode).collect()

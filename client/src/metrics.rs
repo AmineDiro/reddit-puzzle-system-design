@@ -62,7 +62,7 @@ pub struct LoadMetrics {
     /// ...and how many of them the application got to read. The difference was
     /// dropped by a full QUIC receive buffer.
     pub sampled_read_datagrams: Counter,
-    /// Wire v2: clients that miss nothing as far as they know.
+    /// Clients that miss nothing as far as they know.
     pub synced: Counter,
     /// Snapshots received completely, and their size.
     pub snapshots: Counter,

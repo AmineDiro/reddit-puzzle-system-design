@@ -5,14 +5,13 @@ use crate::cooldown::CooldownArray;
 use crate::master::PixelWrite;
 use crate::spsc::SpscRingBuffer;
 use crate::timing_wheel::TimingWheel;
-use protocol::Encoding;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Accepted,
     /// The user painted too recently.
     OnCooldown,
-    /// Outside the canvas, or a color the encoding cannot represent.
+    /// Outside the canvas.
     Invalid,
     /// The master is behind; the user may retry right away.
     QueueFull,
@@ -20,7 +19,6 @@ pub enum Outcome {
 
 /// The cooldowns of one worker's users.
 pub struct PaintGate {
-    encoding: Encoding,
     active: CooldownArray,
     wheel: Box<TimingWheel>,
     /// Wheel bucket of each user's last cooldown.
@@ -28,9 +26,8 @@ pub struct PaintGate {
 }
 
 impl PaintGate {
-    pub fn new(cooldown_secs: usize, encoding: Encoding) -> Self {
+    pub fn new(cooldown_secs: usize) -> Self {
         Self {
-            encoding,
             active: CooldownArray::new(),
             wheel: Box::new(TimingWheel::with_ticks(cooldown_secs)),
             buckets: vec![0; MAX_CONNECTIONS_PER_WORKER],
@@ -48,13 +45,7 @@ impl PaintGate {
         if self.active.is_on_cooldown(user_id) {
             return Outcome::OnCooldown;
         }
-        let (x, y) = (pixel.x as usize, pixel.y as usize);
-        if x >= CANVAS_WIDTH
-            || y >= CANVAS_HEIGHT
-            || !self
-                .encoding
-                .fits((y * CANVAS_WIDTH + x) as u32, pixel.color)
-        {
+        if pixel.x as usize >= CANVAS_WIDTH || pixel.y as usize >= CANVAS_HEIGHT {
             return Outcome::Invalid;
         }
         if queue.push(pixel).is_err() {
@@ -97,7 +88,7 @@ mod tests {
     #[test]
     fn accepted_paint_starts_the_cooldown() {
         let queue = SpscRingBuffer::new();
-        let mut gate = PaintGate::new(10, Encoding::Compact);
+        let mut gate = PaintGate::new(10);
         assert_eq!(gate.paint(3, pixel(0, 0), &queue), Outcome::Accepted);
         gate.advance(9);
         assert_eq!(gate.paint(3, pixel(0, 0), &queue), Outcome::OnCooldown);
@@ -109,7 +100,7 @@ mod tests {
     #[test]
     fn reused_id_inherits_no_cooldown() {
         let queue = SpscRingBuffer::new();
-        let mut gate = PaintGate::new(10, Encoding::Compact);
+        let mut gate = PaintGate::new(10);
         gate.paint(3, pixel(0, 0), &queue);
         gate.paint(4, pixel(0, 0), &queue);
         gate.advance(6);
@@ -126,7 +117,7 @@ mod tests {
     #[test]
     fn invalid_paint_costs_nothing() {
         let queue = SpscRingBuffer::new();
-        let mut gate = PaintGate::new(10, Encoding::Compact);
+        let mut gate = PaintGate::new(10);
         for bad in [pixel(CANVAS_WIDTH, 0), pixel(0, CANVAS_HEIGHT)] {
             assert_eq!(gate.paint(3, bad, &queue), Outcome::Invalid);
         }
@@ -136,21 +127,12 @@ mod tests {
     }
 
     #[test]
-    fn colors_outside_the_palette_are_refused() {
-        let queue = SpscRingBuffer::new();
-        let mut gate = PaintGate::new(10, Encoding::Palette16);
-        let color = |color| PixelWrite { x: 0, y: 0, color };
-        assert_eq!(gate.paint(3, color(16), &queue), Outcome::Invalid);
-        assert_eq!(gate.paint(3, color(15), &queue), Outcome::Accepted);
-    }
-
-    #[test]
     fn full_queue_costs_nothing() {
         let queue = SpscRingBuffer::new();
         for _ in 0..SPSC_CAPACITY {
             assert!(queue.push(pixel(0, 0)).is_ok());
         }
-        let mut gate = PaintGate::new(10, Encoding::Compact);
+        let mut gate = PaintGate::new(10);
         assert_eq!(gate.paint(3, pixel(1, 1), &queue), Outcome::QueueFull);
         queue.pop();
         assert_eq!(gate.paint(3, pixel(1, 1), &queue), Outcome::Accepted);

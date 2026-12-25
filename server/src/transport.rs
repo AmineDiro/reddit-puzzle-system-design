@@ -189,7 +189,7 @@ mod tests {
     use crate::canvas::Canvas;
     use crate::const_settings::{BROADCAST_CHUNK_SIZE, CANVAS_SIZE};
     use crate::updates::{Publisher, UpdateLog};
-    use protocol::{Encoding, Message, Tracker};
+    use protocol::{Message, Tracker};
     use rand::{SeedableRng, rngs::StdRng};
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -336,7 +336,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(1);
         let mut server = server();
         let log = Arc::new(UpdateLog::default());
-        let mut publisher = Publisher::new(log.clone(), Encoding::Compact, 100);
+        let mut publisher = Publisher::new(log.clone(), 100);
         let mut canvas = Canvas::new();
         for _ in 0..60_000 {
             let (x, y) = (rng.gen_range(0..1000), rng.gen_range(0..1000));
@@ -411,12 +411,8 @@ mod tests {
             };
             while let Ok(len) = client.dgram_recv(&mut buf) {
                 match protocol::parse(&buf[..len]).unwrap() {
-                    Message::Delta {
-                        sequence,
-                        encoding,
-                        entries,
-                    } => {
-                        let entries = encoding.read(entries).collect();
+                    Message::Delta { sequence, entries } => {
+                        let entries = protocol::read_entries(entries).collect();
                         tracker.delta(now_ms, sequence, entries, |e| apply(e, &mut replica));
                     }
                     Message::Heartbeat { next } => tracker.heartbeat(now_ms, next),

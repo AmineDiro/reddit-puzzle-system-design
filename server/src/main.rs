@@ -95,14 +95,7 @@ fn main() {
         let stats = Arc::new(WorkerStats::default());
         worker_stats.push((stats.clone(), queue.clone()));
         workers.push((
-            WorkerCore::new(
-                queue,
-                updates.clone(),
-                port,
-                config.cooldown_secs,
-                config.encoding,
-                stats,
-            ),
+            WorkerCore::new(queue, updates.clone(), port, config.cooldown_secs, stats),
             core_id,
         ));
     }
@@ -114,7 +107,6 @@ fn main() {
         worker_queues,
         canvas,
         updates,
-        config.encoding,
         config.broadcast_interval_ms,
         master_stats.clone(),
     );

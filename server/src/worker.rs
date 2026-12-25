@@ -13,7 +13,6 @@ use crate::updates::{Update, UpdateLog};
 use buffer_ring::BufferRing;
 #[cfg(target_os = "linux")]
 use io_uring::{IoUring, opcode, types};
-use protocol::Encoding;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
@@ -175,7 +174,6 @@ impl WorkerCore {
         updates: Arc<UpdateLog>,
         port: u16,
         cooldown_secs: usize,
-        encoding: Encoding,
         stats: Arc<WorkerStats>,
     ) -> Self {
         let mut tx_items = Vec::with_capacity(TX_CAPACITY);
@@ -192,7 +190,7 @@ impl WorkerCore {
 
         Self {
             master_queue,
-            gate: PaintGate::new(cooldown_secs, encoding),
+            gate: PaintGate::new(cooldown_secs),
             port,
             transport: TransportState::new(),
             framing: Framing::new(port),
