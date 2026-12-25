@@ -79,6 +79,8 @@ def main():
     parser.add_argument("--after", required=True)
     parser.add_argument("--before-args", default="", help="extra client options for the before side")
     parser.add_argument("--after-args", default="", help="extra client options for the after side")
+    parser.add_argument("--before-processes", type=int)
+    parser.add_argument("--after-processes", type=int)
     parser.add_argument("--repetitions", type=int, default=3)
     add_run_options(parser)
     args = parser.parse_args()
@@ -91,7 +93,8 @@ def main():
         commit = harness.resolve(getattr(args, name))
         harness.build(commit, "client")
         extra = f"{config.get('extra_client_args') or ''} {getattr(args, name + '_args')}".strip()
-        sides[name] = (commit, {**config, "extra_client_args": extra})
+        processes = getattr(args, name + "_processes") or config["processes"]
+        sides[name] = (commit, {**config, "extra_client_args": extra, "processes": processes})
 
     # The directory name identifies the exact comparison, which makes it resumable.
     key = json.dumps([server, sides], sort_keys=True)

@@ -9,9 +9,9 @@
       "server_cpus": "0-2",
       "client_cpus": "3-5",
       "cooldown_secs": 20,
-      "ramp_secs": 10,
-      "warmup_secs": 15,
-      "measure_secs": 30
+      "ramp_secs": 5,
+      "warmup_secs": 8,
+      "measure_secs": 20
     },
     "remote": {
       "comment": "Bare metal. Needs a 10 Gbit/s path: 500 px/s to 150k clients is over 3 Gbit/s.",
