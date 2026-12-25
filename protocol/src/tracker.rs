@@ -29,7 +29,7 @@ impl<T> Tracker<T> {
             next: None,
             waiting: BTreeMap::new(),
             behind_since: Some(now_ms),
-            last_request: Some(now_ms),
+            last_request: None,
         }
     }
 
@@ -78,7 +78,8 @@ impl<T> Tracker<T> {
 
     /// Whether to ask for a snapshot now. Counts as having asked.
     pub fn should_request(&mut self, now_ms: u64) -> bool {
-        let Some(since) = self.behind_since else {
+        // The first snapshot comes unasked on a reliable stream.
+        let (Some(_), Some(since)) = (self.next, self.behind_since) else {
             return false;
         };
         let patient = now_ms < since + GAP_PATIENCE_MS;
