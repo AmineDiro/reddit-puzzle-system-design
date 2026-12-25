@@ -6,7 +6,7 @@
 use clap::{Args, ValueEnum};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CANVAS_WIDTH: u16 = 1000;
 const CANVAS_HEIGHT: u16 = 1000;
@@ -138,6 +138,14 @@ impl Workload {
             }
         }
     }
+}
+
+/// Wall-clock time, shared by all machines that take part in a burst.
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// FNV-1a over the seed, process name and client index: distinct streams for

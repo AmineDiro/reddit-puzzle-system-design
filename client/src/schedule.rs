@@ -9,8 +9,7 @@
 //! so a stall never turns into a catch-up burst.
 
 use crate::workload::Workload;
-use std::time::Duration;
-use tokio::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What happened to the schedule when one due paint was taken.
 #[derive(Debug, PartialEq)]

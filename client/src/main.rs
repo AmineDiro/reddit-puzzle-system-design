@@ -1,12 +1,11 @@
-use clap::Parser;
-use core_affinity::CoreId;
-use quinn::{Connection, Endpoint};
+use clap::{Parser, ValueEnum};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::time::{Instant, sleep, timeout};
+use std::time::{Duration, Instant};
 
 mod metrics;
+mod pending;
+mod quinn_backend;
 mod schedule;
 mod socket;
 mod tls;
@@ -15,10 +14,8 @@ mod wire;
 mod workload;
 
 use metrics::LoadMetrics;
-use schedule::Schedule;
 use socket::BufferArgs;
-use tx::{PendingPaint, TxScheduler};
-use workload::{Workload, WorkloadArgs};
+use workload::WorkloadArgs;
 
 /// Load generator. The defaults reproduce the original fixed-pixel workload.
 #[derive(Parser, Debug, Clone)]
@@ -38,6 +35,8 @@ struct Args {
     warmup_ms: u64,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    #[arg(long, value_enum, default_value = "quinn")]
+    backend: Backend,
     /// Independent threads to spread the clients over. With more than one,
     /// each is pinned to its own core.
     #[arg(long, default_value_t = 1)]
@@ -66,147 +65,32 @@ struct Args {
     metrics_dir: String,
 }
 
-/// Clients whose QUIC receive queue is checked for silent drops.
-const QUEUE_SAMPLE_CLIENTS: usize = 32;
-
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 /// Everything the simulated users of one worker have in common.
 struct Shared {
     args: Args,
     addr: SocketAddr,
     paint_after: Instant,
     metrics: Arc<LoadMetrics>,
-    tx: TxScheduler,
+    started: Instant,
 }
 
-async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
-    let args = &shared.args;
-    let metrics = &shared.metrics;
-    let mut workload = Workload::new(args.workload, args.seed, &args.id, client);
-    let mut random = workload.connection_stream();
-    let sampled = client < QUEUE_SAMPLE_CLIENTS;
-    let validated = client < args.validate_clients;
-    sleep(workload.random_ms(0, args.max_conn_jitter)).await;
+impl Shared {
+    fn us_since_start(&self, now: Instant) -> u64 {
+        (now - self.started).as_micros() as u64
+    }
 
-    // Kept across reconnects: a returning user is still in the same cycle.
-    let first_paint = workload
-        .first_wait(unix_ms())
-        .map(|wait| shared.paint_after.max(Instant::now()) + wait);
-    let (id, pending) = shared
-        .tx
-        .register(workload, Schedule::new(first_paint), validated);
-
-    loop {
-        let connected = match endpoint.connect(shared.addr, "localhost") {
-            Ok(connecting) => connecting.await.ok(),
-            Err(_) => None,
-        };
-        let expired = match connected {
-            Some(conn) => {
-                metrics.connected_total.add(1);
-                metrics.active.add(1);
-                metrics.validated_active.add(validated as u64);
-                shared.tx.connected(id, conn.clone());
-                let session = receive(&conn, &shared, validated.then_some(&*pending), sampled);
-                let expired = if args.churn_lifetime_ms > 0 {
-                    let lifetime = random.random_ms(1, 2 * args.churn_lifetime_ms);
-                    timeout(lifetime, session).await.is_err()
-                } else {
-                    session.await;
-                    false
-                };
-                shared.tx.disconnected(id);
-                metrics.active.sub(1);
-                metrics.validated_active.sub(validated as u64);
-                if expired {
-                    conn.close(0u32.into(), b"");
-                } else {
-                    metrics.dropped_total.add(1);
-                }
-                expired
-            }
-            None => {
-                metrics.failed.add(1);
-                false
-            }
-        };
-        if !expired {
-            if !args.reconnect {
-                return;
-            }
-            sleep(random.random_ms(1000, 3000)).await;
-        }
+    /// Clients keep their index, and so their random stream, whatever the
+    /// number of workers.
+    fn clients_of(&self, worker: usize) -> impl Iterator<Item = usize> + use<> {
+        (worker..self.args.clients).step_by(self.args.workers)
     }
 }
 
-/// Read datagrams until the connection is lost, decoding them only if this
-/// client validates.
-async fn receive(
-    conn: &Connection,
-    shared: &Shared,
-    validate: Option<&PendingPaint>,
-    sampled: bool,
-) {
-    let metrics = &shared.metrics;
-    let mut quic_datagrams = 0;
-    while let Ok(datagram) = conn.read_datagram().await {
-        metrics.rx_datagrams.add(1);
-        metrics.rx_bytes.add(datagram.len() as u64);
-        if sampled {
-            let total = conn.stats().frame_rx.datagram;
-            metrics.sampled_quic_datagrams.add(total - quic_datagrams);
-            metrics.sampled_read_datagrams.add(1);
-            quic_datagrams = total;
-        }
-        let Some(pending) = validate else { continue };
-        if let Some(mut entries) = wire::delta_entries(&datagram) {
-            metrics.rx_updates.add((datagram.len() / 5) as u64);
-            if !pending.is_none() && entries.any(|entry| pending.matches(entry)) {
-                metrics.record_latency(pending.take(shared.tx.now_us()));
-            }
-        }
-    }
-}
-
-/// One shard: a thread with its own runtime, sockets, connections and metrics.
-/// Nothing on the hot path is shared with other shards.
-fn run_worker(worker: usize, core: Option<CoreId>, shared: Shared) {
-    if let Some(core) = core {
-        core_affinity::set_for_current(core);
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("failed to start the runtime");
-    runtime.block_on(async move {
-        let buffers = &shared.args.buffers;
-        let config = tls::build_optimized_config(buffers);
-        let endpoints: Vec<Endpoint> = (0..shared.args.endpoints.max(1))
-            .map(|i| {
-                let (endpoint, effective) =
-                    socket::client_endpoint(buffers, config.clone()).expect("no UDP socket");
-                if i == 0 {
-                    println!("worker {worker}: UDP buffers per endpoint: {effective:?}");
-                }
-                endpoint
-            })
-            .collect();
-        let shared = Arc::new(shared);
-        // Clients keep their index, and so their random stream, whatever the
-        // number of workers.
-        let clients = (worker..shared.args.clients).step_by(shared.args.workers);
-        for (i, client) in clients.enumerate() {
-            let endpoint = endpoints[i % endpoints.len()].clone();
-            tokio::spawn(simulate_user(endpoint, shared.clone(), client));
-        }
-        shared.tx.run().await;
-    });
+/// How a worker drives its connections.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Backend {
+    /// Quinn on Tokio: the reference implementation.
+    Quinn,
 }
 
 fn main() {
@@ -222,7 +106,8 @@ fn main() {
 
     // Only cores this process may use, so a container CPU set is respected.
     let cores = core_affinity::get_core_ids().unwrap_or_default();
-    let paint_after = Instant::now() + Duration::from_millis(args.warmup_ms);
+    let started = Instant::now();
+    let paint_after = started + Duration::from_millis(args.warmup_ms);
     let mut metrics = Vec::new();
     let mut threads = Vec::new();
     for worker in 0..args.workers {
@@ -231,7 +116,7 @@ fn main() {
             args: args.clone(),
             addr,
             paint_after,
-            tx: TxScheduler::new(worker_metrics.clone()),
+            started,
             metrics: worker_metrics.clone(),
         };
         metrics.push(worker_metrics);
@@ -240,7 +125,14 @@ fn main() {
         let core = pin.then(|| cores[worker]);
         let thread = std::thread::Builder::new()
             .name(format!("shard-{worker}"))
-            .spawn(move || run_worker(worker, core, shared))
+            .spawn(move || {
+                if let Some(core) = core {
+                    core_affinity::set_for_current(core);
+                }
+                match shared.args.backend {
+                    Backend::Quinn => quinn_backend::run(worker, shared),
+                }
+            })
             .expect("failed to start a worker");
         threads.push(thread);
     }
