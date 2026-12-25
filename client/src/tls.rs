@@ -1,3 +1,4 @@
+use crate::socket::BufferArgs;
 use quinn::ClientConfig;
 use rustls::client::{ServerCertVerified, ServerCertVerifier};
 use rustls::{Certificate, Error, ServerName};
@@ -21,7 +22,7 @@ impl ServerCertVerifier for RecklessVerifier {
     }
 }
 
-pub fn build_optimized_config() -> ClientConfig {
+pub fn build_optimized_config(buffers: &BufferArgs) -> ClientConfig {
     let mut crypto = rustls::ClientConfig::builder()
         .with_safe_defaults()
         .with_custom_certificate_verifier(Arc::new(RecklessVerifier))
@@ -50,8 +51,8 @@ pub fn build_optimized_config() -> ClientConfig {
     transport.max_concurrent_uni_streams(0u32.into());
 
     // Datagram buffers — enough for a few broadcast chunks.
-    transport.datagram_receive_buffer_size(Some(8192));
-    transport.datagram_send_buffer_size(1024);
+    transport.datagram_receive_buffer_size(Some(buffers.quic_rcvbuf));
+    transport.datagram_send_buffer_size(buffers.quic_sndbuf);
 
     config.transport_config(Arc::new(transport));
 

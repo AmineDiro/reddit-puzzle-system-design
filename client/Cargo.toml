@@ -11,6 +11,7 @@ quinn = "0.10.2"
 rustls = { version = "0.21.7", features = ["quic", "dangerous_configuration"] }
 bytes = "1.5"
 core_affinity = "0.8.3"
+socket2 = "0.6.2"
 
 [features]
 debug-logs = []

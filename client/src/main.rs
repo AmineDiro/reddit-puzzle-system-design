@@ -8,12 +8,14 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 mod metrics;
 mod schedule;
+mod socket;
 mod tls;
 mod wire;
 mod workload;
 
 use metrics::LoadMetrics;
 use schedule::Schedule;
+use socket::BufferArgs;
 use wire::PaintEncoder;
 use workload::{Workload, WorkloadArgs};
 
@@ -52,6 +54,8 @@ struct Args {
     churn_lifetime_ms: u64,
     #[command(flatten)]
     workload: WorkloadArgs,
+    #[command(flatten)]
+    buffers: BufferArgs,
     #[arg(long, default_value = "/metrics")]
     metrics_dir: String,
 }
@@ -236,11 +240,15 @@ fn run_worker(worker: usize, core: Option<CoreId>, shared: Shared) {
         .build()
         .expect("failed to start the runtime");
     runtime.block_on(async move {
-        let config = tls::build_optimized_config();
+        let buffers = &shared.args.buffers;
+        let config = tls::build_optimized_config(buffers);
         let endpoints: Vec<Endpoint> = (0..shared.args.endpoints.max(1))
-            .map(|_| {
-                let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-                endpoint.set_default_client_config(config.clone());
+            .map(|i| {
+                let (endpoint, effective) =
+                    socket::client_endpoint(buffers, config.clone()).expect("no UDP socket");
+                if i == 0 {
+                    println!("worker {worker}: UDP buffers per endpoint: {effective:?}");
+                }
                 endpoint
             })
             .collect();
