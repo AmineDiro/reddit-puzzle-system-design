@@ -167,8 +167,6 @@ def analyze(run_dir, config):
             "connections_dropped": c.get("dropped_total"),
             "connects_s": per_sec("connected_total"),
             "scheduled_s": per_sec("scheduled"),
-            # Of the datagrams QUIC received, the share the application read.
-            "client_queue_ratio": ratio(c.get("sampled_read_datagrams"), c.get("sampled_quic_datagrams")),
             "tx_s": per_sec("tx_pixels"),
             "missed_s": per_sec("missed"),
             "enqueue_errors": c.get("enqueue_errors"),

@@ -57,11 +57,6 @@ pub struct LoadMetrics {
     pub latency: [Counter; LATENCY_BOUNDS_MS.len() + 1],
     /// Own paints never seen back: rejected, lost, or already that color.
     pub paints_unseen: Counter,
-    /// For a sample of clients: datagrams that reached the QUIC connection...
-    pub sampled_quic_datagrams: Counter,
-    /// ...and how many of them the application got to read. The difference was
-    /// dropped by a full QUIC receive buffer.
-    pub sampled_read_datagrams: Counter,
     /// Clients that miss nothing as far as they know.
     pub synced: Counter,
     /// Snapshots received completely, and their size.
@@ -90,8 +85,7 @@ impl LoadMetrics {
             "timestamp,active,failed,tx_pixels,tx_pps,rx_dgram_s,rx_mbps,\
              connected_total,dropped_total,rx_datagrams,rx_bytes,rx_updates,paints_unseen,\
              timestamp_ms,scheduled,missed,enqueue_errors,\
-             sampled_quic_datagrams,sampled_read_datagrams,validated_active,\
-             synced,snapshots,snapshot_bytes,resyncs",
+             validated_active,synced,snapshots,snapshot_bytes,resyncs",
         );
         for bound in LATENCY_BOUNDS_MS {
             header.push_str(&format!(",latency_le_{bound}ms"));
@@ -117,7 +111,7 @@ impl LoadMetrics {
             .unwrap_or_default()
             .as_millis();
         let mut row = format!(
-            "{},{},{},{},{},{},{:.3},{},{},{},{},{},{},{timestamp},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{:.3},{},{},{},{},{},{},{timestamp},{},{},{},{},{},{},{},{}",
             timestamp / 1000,
             self.active.get(),
             self.failed.get(),
@@ -134,8 +128,6 @@ impl LoadMetrics {
             self.scheduled.get(),
             self.missed.get(),
             self.enqueue_errors.get(),
-            self.sampled_quic_datagrams.get(),
-            self.sampled_read_datagrams.get(),
             self.validated_active.get(),
             self.synced.get(),
             self.snapshots.get(),
