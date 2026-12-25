@@ -107,6 +107,7 @@ impl TransportState {
     /// that has not been requested yet.
     fn process_datagrams_internal(
         session: &mut Session,
+        is_new: bool,
         scratch: &mut Vec<PixelWrite>,
         malformed: &mut u64,
     ) -> bool {
@@ -115,7 +116,7 @@ impl TransportState {
         if !conn.is_established() {
             return false;
         }
-        let mut needs_snapshot = !std::mem::replace(&mut session.greeted, true);
+        let mut needs_snapshot = is_new;
 
         let mut dgram_buf = [0; DGRAM_MAX_SEND_SIZE];
         while let Ok(len) = conn.dgram_recv(&mut dgram_buf) {
@@ -161,10 +162,14 @@ impl TransportState {
             to: local,
         };
         let _ = session.conn.recv(buf, recv_info);
+        let is_new = session.conn.is_established() && !session.greeted;
+        session.greeted |= is_new;
 
-        if Self::process_datagrams_internal(session, scratch, &mut self.malformed_datagrams) {
+        if Self::process_datagrams_internal(session, is_new, scratch, &mut self.malformed_datagrams)
+        {
             self.awaiting_snapshot.push(user_id);
         }
+        self.connections.established += is_new as usize;
         // Even without paints there may be something to acknowledge.
         self.connections.mark_ready(user_id);
 
@@ -187,7 +192,7 @@ mod tests {
     use protocol::{Encoding, Message, Tracker};
     use rand::{SeedableRng, rngs::StdRng};
     use std::collections::HashMap;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn addr(last: u8, port: u16) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, last], port))
@@ -274,6 +279,25 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_starts_with_garbage_gets_a_deadline() {
+        let mut server = server();
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        config.set_application_protos(&[b"x"]).unwrap();
+        let id = quiche::ConnectionId::from_ref(&[1; 8]);
+        let (client, local) = (addr(1, 1000), addr(2, 4433));
+        let mut conn = quiche::connect(None, &id, client, local, &mut config).unwrap();
+        let mut packet = [0; 1500];
+        let (len, _) = conn.send(&mut packet).unwrap();
+        packet[len - 1] ^= 1; // breaks the authentication tag
+        server.handle_incoming(&mut packet[..len], client, local);
+        // The answer is a close, after which a timer ends the connection.
+        let session = server.connections.get_mut(0).unwrap();
+        while session.conn.send(&mut packet).is_ok() {}
+        server.connections.schedule(0);
+        assert!(server.connections.next_deadline().is_some());
+    }
+
+    #[test]
     fn closed_connections_free_their_id() {
         let mut server = server();
         let mut client = connect(&mut server, 1000, 8);
@@ -286,17 +310,23 @@ mod tests {
             addr(2, 4433),
             || false,
         );
+        server.connections.schedule(0);
         // The server drains before it forgets the connection.
-        for (_, session) in server.connections.iter_mut() {
-            let conn = &mut session.conn;
-            assert!(conn.is_draining());
-            std::thread::sleep(conn.timeout().unwrap());
-            conn.on_timeout();
-        }
         let mut forgotten = Vec::new();
-        server.connections.remove_closed(|id| forgotten.push(id));
+        assert!(server.connections.get_mut(0).unwrap().conn.is_draining());
+        server
+            .connections
+            .fire_timers(Instant::now(), |id| forgotten.push(id));
+        assert!(forgotten.is_empty());
+        let end = server.connections.next_deadline().unwrap();
+        std::thread::sleep(end - Instant::now());
+        server
+            .connections
+            .fire_timers(Instant::now(), |id| forgotten.push(id));
         assert_eq!(forgotten, [0]);
         assert!(server.connections.is_empty());
+        assert_eq!(server.connections.established, 0);
+        assert_eq!(server.connections.next_deadline(), None);
     }
 
     /// Every kind of recovery at once: the snapshot on joining, lost deltas,
