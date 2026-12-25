@@ -41,6 +41,17 @@ impl TimingWheel {
         }
     }
 
+    /// Advance the wheel by `elapsed_ticks`, evicting everything that expired.
+    ///
+    /// Capped at one full revolution: that already visits every bucket, so all
+    /// existing cooldowns are cleared however long the caller was asleep.
+    #[inline]
+    pub fn advance(&mut self, elapsed_ticks: u64, master: &mut CooldownArray) {
+        for _ in 0..elapsed_ticks.min(TIMING_WHEEL_TICKS as u64) {
+            self.tick(master);
+        }
+    }
+
     #[inline(always)]
     pub fn add_cooldown(&mut self, local_id: u32) {
         // Find bucket that is basically just before current tick
@@ -76,5 +87,38 @@ mod tests {
         // Next tick should clear it
         wheel.tick(&mut master);
         assert!(!master.is_on_cooldown(55));
+    }
+
+    #[test]
+    fn test_advance_catches_up_on_missed_ticks() {
+        let mut master = CooldownArray::new();
+        let mut wheel = TimingWheel::new();
+
+        master.set_cooldown(55);
+        wheel.add_cooldown(55);
+
+        // One late wakeup must count for all the seconds slept through
+        wheel.advance(TIMING_WHEEL_TICKS as u64 - 1, &mut master);
+        assert!(master.is_on_cooldown(55));
+
+        wheel.advance(1, &mut master);
+        assert!(!master.is_on_cooldown(55));
+    }
+
+    #[test]
+    fn test_advance_beyond_full_revolution_clears_everything() {
+        let mut master = CooldownArray::new();
+        let mut wheel = TimingWheel::new();
+
+        master.set_cooldown(1);
+        wheel.add_cooldown(1);
+        wheel.advance(10, &mut master);
+        master.set_cooldown(2);
+        wheel.add_cooldown(2);
+
+        // Must also return promptly for a huge gap
+        wheel.advance(u64::MAX, &mut master);
+        assert!(master.bits.iter().all(|&b| b == 0));
+        assert!(wheel.wheel.iter().all(|w| w.bits.iter().all(|&b| b == 0)));
     }
 }

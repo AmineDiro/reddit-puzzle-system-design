@@ -261,8 +261,10 @@ impl WorkerCore {
         let now_sec = crate::time::CLOCK.now_sec();
 
         if now_sec > *last_tick_sec {
-            // Execute O(1) tick mass eviction
-            self.timing_wheel.tick(&mut self.cooldown_master);
+            // The loop only wakes on I/O, so several seconds may have elapsed
+            // since the last call: catch up on every missed tick.
+            self.timing_wheel
+                .advance(now_sec - *last_tick_sec, &mut self.cooldown_master);
             *last_tick_sec = now_sec;
         }
     }
