@@ -9,7 +9,7 @@ x-worker-config: &worker-base
     dockerfile: docker/Dockerfile
     target: loadgen
   security_opt:
-    - seccomp=docker/seccomp-io-uring.json
+    - seccomp=./seccomp-io-uring.json
   ulimits:
     nofile: 1048576
     memlock: -1

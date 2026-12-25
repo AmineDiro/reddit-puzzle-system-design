@@ -25,10 +25,13 @@ python3 bench/campaign.py --preflight
 ```
 
 This builds the server once, which takes a few minutes the first time. A good
-result ends like this:
+result has only `ok` lines. The `note` is harmless:
 
 ```text
-PREFLIGHT_OUTPUT
+ok    io_uring setup
+ok    bounded wait (EXT_ARG)
+ok    RecvMsgMulti + ProvideBuffers
+note  32 MiB socket buffers: clamped to 7324 KiB by net.core.rmem_max
 ```
 
 ## 3. First run
@@ -37,10 +40,19 @@ PREFLIGHT_OUTPUT
 python3 bench/campaign.py HEAD --repetitions 1
 ```
 
-One run takes about a minute. The result looks like this:
+One run takes about a minute, plus a few minutes if something must be compiled.
+The result looks like this:
 
 ```text
-RUN_OUTPUT
+| Metric | Median | Range |
+|---|---:|---:|
+| CPU us per delivered update | 0.117 | 0.117 to 0.117 |
+| Bytes per delivered update | 4.7 | 4.7 to 4.7 |
+| Worker CPU cores | 0.569 | 0.569 to 0.569 |
+| Memory MB | 646 | 646 to 646 |
+| Delivered updates/s | 4,844,240 | 4,844,240 to 4,844,240 |
+| P50 latency ms | 75 | 75 to 75 |
+| P99 latency ms | 150 | 150 to 150 |
 ```
 
 Everything is saved in `bench_results/`. Git ignores this folder.
@@ -79,6 +91,8 @@ workloads are in `scenarios.json`. `--help` lists everything.
 
 ## 6. Read the numbers
 
+- An **update** is one changed pixel that reaches one client.
+- **P50 / P99 latency**: half / 99% of the paints are visible within this time.
 - Look at **CPU per delivered update** first. Lower is better.
 - **Verdict** is empty when the change is under 2% or the runs overlap. Then you
   cannot say that anything changed.
