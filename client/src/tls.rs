@@ -34,6 +34,9 @@ pub fn build_optimized_config() -> ClientConfig {
     // 1 min timeout
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(60).try_into().unwrap()));
 
+    // Idle clients must survive quiet periods. Only sent when nothing else is.
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(20)));
+
     // Aggressively shrink windows for memory efficiency.
     // Each client only sends 5-byte pixels and receives small broadcast diffs.
     // Default receive_window is 16MB (!)

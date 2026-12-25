@@ -1,180 +1,218 @@
-// Dependencies needed in Cargo.toml:
-// tokio = { version = "1.32", features = ["full"] }
-// quinn = "0.10.2"
-// rand = "0.8"
-// clap = { version = "4.4", features = ["derive"] }
-
-use bytes::Bytes;
 use clap::Parser;
 use quinn::Endpoint;
-use rand::Rng;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::time::sleep;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::{Instant, sleep, sleep_until};
 
 mod metrics;
 mod tls;
+mod wire;
+mod workload;
 
+use metrics::LoadMetrics;
+use workload::{Workload, WorkloadArgs};
+
+/// Load generator. The defaults reproduce the original fixed-pixel workload.
 #[derive(Parser, Debug, Clone)]
 struct Args {
     #[arg(long)]
     target: String,
     #[arg(long)]
     clients: usize,
+    /// Unique name of this process: names the metrics file and seeds the RNG.
     #[arg(long)]
     id: String,
-    #[arg(long, default_value_t = 10000)]
+    /// Connections are opened at random times within this window.
+    #[arg(long, alias = "ramp-ms", default_value_t = 10000)]
     max_conn_jitter: u64,
-    #[arg(long, default_value_t = 1000)]
-    min_pixel_wait: u64,
-    #[arg(long, default_value_t = 10000)]
-    max_pixel_wait: u64,
+    /// Nobody paints before this long after process start.
+    #[arg(long, default_value_t = 0)]
+    warmup_ms: u64,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// UDP sockets to spread clients over. Each source port hashes to one
+    /// server worker, so use many more endpoints than workers.
+    #[arg(long, default_value_t = 64)]
+    endpoints: usize,
+    /// Reconnect after a failed or lost connection.
+    #[arg(long)]
+    reconnect: bool,
+    /// Close each connection after a random lifetime up to twice this value,
+    /// then reconnect. 0 disables churn.
+    #[arg(long, default_value_t = 0)]
+    churn_lifetime_ms: u64,
+    #[command(flatten)]
+    workload: WorkloadArgs,
     #[arg(long, default_value = "/metrics")]
     metrics_dir: String,
 }
 
-pub fn rle_decompress(src: &[u8], dst: &mut [u8]) -> usize {
-    let mut src_idx = 0;
-    let mut dst_idx = 0;
-    while src_idx + 1 < src.len() {
-        let count = src[src_idx] as usize;
-        let color = src[src_idx + 1];
-        src_idx += 2;
-        for _ in 0..count {
-            if dst_idx < dst.len() {
-                dst[dst_idx] = color;
-                dst_idx += 1;
-            }
-        }
-    }
-    dst_idx
+/// Stop waiting for an own paint to show up after this long.
+const PAINT_VISIBLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// An own paint that has not been broadcast back yet.
+struct PendingPaint {
+    index: u32,
+    color: u8,
+    sent: Instant,
 }
 
-async fn simulate_user(endpoint: Endpoint, metrics: Arc<metrics::LoadMetrics>, args: Args) {
-    let target_cleaned = args.target.replace("https://", "").replace("http://", "");
-    let addr = target_cleaned
-        .parse::<std::net::SocketAddr>()
-        .expect("Invalid target format");
+enum Outcome {
+    /// The churn lifetime expired.
+    Expired,
+    Lost,
+}
 
-    #[cfg(feature = "debug-logs")]
-    println!("Client {} connecting to {}...", metrics.id, addr);
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
-    let conn: quinn::Connection = match endpoint.connect(addr, "localhost") {
-        Ok(connecting) => match connecting.await {
-            Ok(c) => {
-                #[cfg(feature = "debug-logs")]
-                println!("Client {} connected successfully!", metrics.id);
+async fn simulate_user(
+    endpoint: Endpoint,
+    addr: std::net::SocketAddr,
+    metrics: Arc<LoadMetrics>,
+    args: Arc<Args>,
+    paint_after: Instant,
+    client: usize,
+) {
+    let mut workload = Workload::new(args.workload.clone(), args.seed, &args.id, client);
+    sleep(workload.random_ms(0, args.max_conn_jitter)).await;
+
+    // Kept across reconnects: a returning user is still in the same cycle.
+    let mut next_paint = workload
+        .first_wait(unix_ms())
+        .map(|wait| paint_after.max(Instant::now()) + wait);
+
+    loop {
+        let connected = match endpoint.connect(addr, "localhost") {
+            Ok(connecting) => connecting.await.ok(),
+            Err(_) => None,
+        };
+        let expired = match connected {
+            Some(conn) => {
+                metrics.connected_total.add(1);
                 metrics.active.add(1);
-                c
+                let lifetime = (args.churn_lifetime_ms > 0)
+                    .then(|| Instant::now() + workload.random_ms(1, 2 * args.churn_lifetime_ms));
+                let outcome =
+                    run_session(&conn, &metrics, &mut workload, &mut next_paint, lifetime).await;
+                metrics.active.sub(1);
+                match outcome {
+                    Outcome::Expired => conn.close(0u32.into(), b""),
+                    Outcome::Lost => metrics.dropped_total.add(1),
+                }
+                matches!(outcome, Outcome::Expired)
             }
-            Err(e) => {
-                #[cfg(feature = "debug-logs")]
-                println!("Client {} failed to connect: {:?}", metrics.id, e);
+            None => {
                 metrics.failed.add(1);
+                false
+            }
+        };
+        if !expired {
+            if !args.reconnect {
                 return;
             }
-        },
-        Err(e) => {
-            #[cfg(feature = "debug-logs")]
-            println!("Client {} endpoint connect error: {:?}", metrics.id, e);
-            metrics.failed.add(1);
-            return;
+            sleep(workload.random_ms(1000, 3000)).await;
         }
-    };
+    }
+}
 
-    // TX payload prep
-    let mut payload = [0u8; 5];
-    payload[0..2].copy_from_slice(&100u16.to_ne_bytes());
-    payload[2..4].copy_from_slice(&200u16.to_ne_bytes());
-    payload[4] = 255;
-    let payload_bytes = Bytes::copy_from_slice(&payload);
+async fn run_session(
+    conn: &quinn::Connection,
+    metrics: &LoadMetrics,
+    workload: &mut Workload,
+    next_paint: &mut Option<Instant>,
+    lifetime: Option<Instant>,
+) -> Outcome {
+    let mut pending: Option<PendingPaint> = None;
+    // One timer, reset in place, serves both painting and churn.
+    let far = Instant::now() + Duration::from_secs(365 * 86400);
+    let wake_at =
+        |next_paint: Option<Instant>| next_paint.into_iter().chain(lifetime).min().unwrap_or(far);
+    let timer = sleep_until(wake_at(*next_paint));
+    tokio::pin!(timer);
 
-    // Optimized Sleep: Pin the future once to avoid reallocation churn in tokio::select!
-    let sleep_duration = if args.min_pixel_wait >= args.max_pixel_wait {
-        args.min_pixel_wait
-    } else {
-        rand::thread_rng().gen_range(args.min_pixel_wait..args.max_pixel_wait)
-    };
-    let sleep = sleep(Duration::from_millis(sleep_duration));
-    tokio::pin!(sleep);
-
-    // Single loop for both RX and TX to save task overhead
     loop {
         tokio::select! {
-            // RX: Read incoming datagrams
-            res = conn.read_datagram() => {
-                match res {
-                    Ok(dgram) => {
-                        metrics.rx_datagrams.add(1);
-                        metrics.rx_bytes.add(dgram.len());
-                    }
-                    Err(_) => {
-                        // Connection closed
-                        break;
+            datagram = conn.read_datagram() => {
+                let Ok(datagram) = datagram else { return Outcome::Lost };
+                metrics.rx_datagrams.add(1);
+                metrics.rx_bytes.add(datagram.len() as u64);
+                if let Some(entries) = wire::delta_entries(&datagram) {
+                    metrics.rx_updates.add((datagram.len() / 5) as u64);
+                    if let Some(paint) = &pending {
+                        let own = (paint.index, paint.color);
+                        if entries.into_iter().any(|entry| entry == own) {
+                            metrics.record_latency(paint.sent.elapsed());
+                            pending = None;
+                        }
                     }
                 }
             }
-            // TX: Periodic pixel update
-            _ = &mut sleep => {
-                if conn.send_datagram(payload_bytes.clone()).is_err() {
-                    break;
+            _ = &mut timer => {
+                let now = Instant::now();
+                if lifetime.is_some_and(|end| end <= now) {
+                    return Outcome::Expired;
+                }
+                let pixel = workload.pixel();
+                if conn.send_datagram(wire::encode_paint(pixel)).is_err() {
+                    return Outcome::Lost;
                 }
                 metrics.tx_pixels.add(1);
-
-                // Reset rather than re-create sleep future
-                let next_wait = if args.min_pixel_wait >= args.max_pixel_wait {
-                    args.min_pixel_wait
-                } else {
-                    rand::thread_rng().gen_range(args.min_pixel_wait..args.max_pixel_wait)
-                };
-                sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(next_wait));
+                // Track one paint at a time. At high paint rates most paints
+                // are skipped, which samples latency instead of biasing it.
+                if pending.as_ref().is_some_and(|p| p.sent.elapsed() > PAINT_VISIBLE_TIMEOUT) {
+                    metrics.paints_unseen.add(1);
+                    pending = None;
+                }
+                pending.get_or_insert(PendingPaint {
+                    index: wire::pixel_index(pixel),
+                    color: pixel.2,
+                    sent: now,
+                });
+                *next_paint = workload.next_wait(unix_ms()).map(|wait| now + wait);
+                timer.as_mut().reset(wake_at(*next_paint));
             }
         }
     }
-
-    metrics.active.add(usize::MAX); // Subtract 1 (wrapping) to indicate disconnection
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let args = Args::parse();
+    let args = Arc::new(Args::parse());
+    let addr = args
+        .target
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .parse()
+        .expect("--target must be IP:PORT");
     let config = tls::build_optimized_config();
 
-    // Use a pool of endpoints to rotate source ports.
-    // This allows SO_REUSEPORT on the server to distribute load across all worker threads.
-    // 64 endpoints is plenty to cover the hashing diversity for 5-8 server workers.
-    let num_endpoints = 64;
-    let mut endpoints = Vec::with_capacity(num_endpoints);
-    for _ in 0..num_endpoints {
-        let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(config.clone());
-        endpoints.push(endpoint);
-    }
+    let endpoints: Vec<Endpoint> = (0..args.endpoints.max(1))
+        .map(|_| {
+            let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(config.clone());
+            endpoint
+        })
+        .collect();
 
-    let metrics = metrics::LoadMetrics::new(args.id.clone());
-    metrics::spawn_csv_exporter(metrics.clone(), args.id.clone(), args.metrics_dir.clone());
+    let metrics = Arc::new(LoadMetrics::default());
+    metrics::spawn_csv_exporter(metrics.clone(), &args.id, &args.metrics_dir);
 
-    println!(
-        "Starting worker {} ramping up {} clients using {} source ports...",
-        args.id, args.clients, num_endpoints
-    );
-
-    for i in 0..args.clients {
-        let ep = endpoints[i % num_endpoints].clone();
-        let m = metrics.clone();
-        let a = args.clone();
-
-        tokio::spawn(async move {
-            let jitter = if a.max_conn_jitter == 0 {
-                0
-            } else {
-                rand::thread_rng().gen_range(0..a.max_conn_jitter)
-            };
-            if jitter > 0 {
-                sleep(Duration::from_millis(jitter)).await;
-            }
-            simulate_user(ep, m, a).await;
-        });
+    println!("Starting {} with {args:?}", args.id);
+    let paint_after = Instant::now() + Duration::from_millis(args.warmup_ms);
+    for client in 0..args.clients {
+        tokio::spawn(simulate_user(
+            endpoints[client % endpoints.len()].clone(),
+            addr,
+            metrics.clone(),
+            args.clone(),
+            paint_after,
+            client,
+        ));
     }
 
     std::future::pending::<()>().await;

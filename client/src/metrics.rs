@@ -1,124 +1,156 @@
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::fs::OpenOptions;
-use tokio::io::AsyncWriteExt;
-use tokio::time::{Duration, sleep};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[repr(align(64))]
-pub struct AlignedAtomic(AtomicUsize);
+/// Upper bounds (ms) of the latency buckets; one more bucket catches the rest.
+pub const LATENCY_BOUNDS_MS: [u64; 20] = [
+    1, 2, 5, 10, 20, 35, 50, 75, 100, 125, 150, 200, 300, 500, 750, 1000, 1500, 2000, 5000, 10000,
+];
 
-impl AlignedAtomic {
-    pub const fn new(val: usize) -> Self {
-        Self(AtomicUsize::new(val))
+#[derive(Default)]
+pub struct Counter(AtomicU64);
+
+impl Counter {
+    #[inline(always)]
+    pub fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
     }
     #[inline(always)]
-    pub fn add(&self, val: usize) {
-        self.0.fetch_add(val, Ordering::Relaxed);
+    pub fn sub(&self, n: u64) {
+        self.0.fetch_sub(n, Ordering::Relaxed);
     }
-    pub fn get(&self) -> usize {
+    #[inline(always)]
+    pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
 }
 
+/// Totals for one load generator process, which runs on a single thread.
+#[derive(Default)]
 pub struct LoadMetrics {
-    pub id: String,
-    pub active: AlignedAtomic,
-    pub failed: AlignedAtomic,
-    pub tx_pixels: AlignedAtomic,
-    pub rx_datagrams: AlignedAtomic,
-    pub rx_bytes: AlignedAtomic,
+    /// Established connections right now.
+    pub active: Counter,
+    pub failed: Counter,
+    pub connected_total: Counter,
+    /// Established connections lost without the client asking for it.
+    pub dropped_total: Counter,
+    /// Offered load: paint requests sent.
+    pub tx_pixels: Counter,
+    pub rx_datagrams: Counter,
+    pub rx_bytes: Counter,
+    /// Pixel updates received inside delta datagrams.
+    pub rx_updates: Counter,
+    /// Own paints seen in a broadcast, by paint-to-visible latency.
+    pub latency: [Counter; LATENCY_BOUNDS_MS.len() + 1],
+    /// Own paints never seen back: rejected, lost, or already that color.
+    pub paints_unseen: Counter,
 }
 
 impl LoadMetrics {
-    pub fn new(id: String) -> Arc<Self> {
-        Arc::new(Self {
-            id,
-            active: AlignedAtomic::new(0),
-            failed: AlignedAtomic::new(0),
-            tx_pixels: AlignedAtomic::new(0),
-            rx_datagrams: AlignedAtomic::new(0),
-            rx_bytes: AlignedAtomic::new(0),
-        })
+    pub fn record_latency(&self, latency: Duration) {
+        let ms = latency.as_millis() as u64;
+        let bucket = LATENCY_BOUNDS_MS.partition_point(|&bound| bound < ms);
+        self.latency[bucket].add(1);
+    }
+
+    fn header() -> String {
+        // The first seven columns are what bench/plot_results.py reads.
+        let mut header = String::from(
+            "timestamp,active,failed,tx_pixels,tx_pps,rx_dgram_s,rx_mbps,\
+             connected_total,dropped_total,rx_datagrams,rx_bytes,rx_updates,paints_unseen",
+        );
+        for bound in LATENCY_BOUNDS_MS {
+            header.push_str(&format!(",latency_le_{bound}ms"));
+        }
+        header.push_str(",latency_gt");
+        header
+    }
+
+    fn row(&self, last: &mut [u64; 3]) -> String {
+        let now = [
+            self.tx_pixels.get(),
+            self.rx_datagrams.get(),
+            self.rx_bytes.get(),
+        ];
+        let rates = [now[0] - last[0], now[1] - last[1], now[2] - last[2]];
+        *last = now;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut row = format!(
+            "{timestamp},{},{},{},{},{},{:.3},{},{},{},{},{},{}",
+            self.active.get(),
+            self.failed.get(),
+            now[0],
+            rates[0],
+            rates[1],
+            rates[2] as f64 * 8.0 / 1e6,
+            self.connected_total.get(),
+            self.dropped_total.get(),
+            now[1],
+            now[2],
+            self.rx_updates.get(),
+            self.paints_unseen.get(),
+        );
+        for bucket in &self.latency {
+            row.push_str(&format!(",{}", bucket.get()));
+        }
+        row
     }
 }
 
-pub fn spawn_csv_exporter(metrics: Arc<LoadMetrics>, worker_id: String, metrics_dir: String) {
-    tokio::spawn(async move {
-        // Ansible playbook expects metrics in /opt/canvas/metrics/
-        let path = format!("{}/{}_data.csv", metrics_dir, worker_id);
-        // Fallback for non-docker runs to `./test_results/` might be nice, but to match blueprint, we stick to /metrics
-        let file_res = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .await;
-
-        let mut file = match file_res {
-            Ok(f) => Some(f),
-            Err(_e) => {
-                // Fallback for local testing maybe?
-                let fallback = format!("{}_data.csv", worker_id);
-                if let Ok(f) = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&fallback)
-                    .await
-                {
-                    Some(f)
-                } else {
-                    eprintln!(
-                        "Could not open metrics file at {} or fallback {}, ignoring metrics reporting.",
-                        path, fallback
-                    );
-                    None
-                }
-            }
-        };
-
-        if let Some(ref mut f) = file {
-            let _ = f
-                .write_all(b"timestamp,active,failed,tx_pixels,tx_pps,rx_dgram_s,rx_mbps\n")
-                .await;
+/// Write one row of cumulative values per second to `<dir>/<id>_data.csv`.
+///
+/// Runs on its own thread, so rows keep coming even if the load generator is
+/// saturated; a stall would otherwise hide in the very metric that shows it.
+pub fn spawn_csv_exporter(metrics: Arc<LoadMetrics>, id: &str, dir: &str) {
+    let name = format!("{id}_data.csv");
+    let file =
+        std::fs::File::create(Path::new(dir).join(&name)).or_else(|_| std::fs::File::create(&name));
+    let mut file = match file {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("Metrics disabled, cannot write {name} in {dir} or here: {e}");
+            return;
         }
-
-        let (mut last_dgrams, mut last_bytes, mut last_tx) = (0, 0, 0);
-
+    };
+    std::thread::spawn(move || {
+        let mut last = [0; 3];
+        let _ = writeln!(file, "{}", LoadMetrics::header());
         loop {
-            sleep(Duration::from_secs(1)).await;
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-
-            let current_dgrams = metrics.rx_datagrams.get();
-            let current_bytes = metrics.rx_bytes.get();
-            let current_tx = metrics.tx_pixels.get();
-
-            let dps = current_dgrams - last_dgrams;
-            let tx_pps = current_tx - last_tx;
-            let mbps = ((current_bytes - last_bytes) as f64 * 8.0) / 1_000_000.0;
-
-            let row = format!(
-                "{},{},{},{},{},{},{:.3}\n",
-                ts,
-                metrics.active.get(),
-                metrics.failed.get(),
-                metrics.tx_pixels.get(),
-                tx_pps,
-                dps,
-                mbps
-            );
-
-            if let Some(ref mut f) = file {
-                let _ = f.write_all(row.as_bytes()).await;
+            std::thread::sleep(Duration::from_secs(1));
+            if writeln!(file, "{}", metrics.row(&mut last)).is_err() {
+                return;
             }
-
-            last_dgrams = current_dgrams;
-            last_bytes = current_bytes;
-            last_tx = current_tx;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_match_the_header() {
+        let metrics = LoadMetrics::default();
+        let columns = LoadMetrics::header().split(',').count();
+        assert_eq!(metrics.row(&mut [0; 3]).split(',').count(), columns);
+    }
+
+    #[test]
+    fn latency_lands_in_the_right_bucket() {
+        let metrics = LoadMetrics::default();
+        for ms in [0, 1, 2, 100, 101, 60_000] {
+            metrics.record_latency(Duration::from_millis(ms));
+        }
+        let counts: Vec<u64> = metrics.latency.iter().map(Counter::get).collect();
+        assert_eq!(counts[0], 2); // <= 1 ms
+        assert_eq!(counts[1], 1); // <= 2 ms
+        assert_eq!(counts[8], 1); // <= 100 ms
+        assert_eq!(counts[9], 1); // <= 125 ms
+        assert_eq!(*counts.last().unwrap(), 1);
+    }
 }
