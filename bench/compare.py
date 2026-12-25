@@ -6,7 +6,8 @@
 
 Runs alternate A B B A A B ... so that slow drift of the machine hits both sides
 equally. Finished runs are kept: rerunning the same command resumes. A
-difference is only called better or worse if the two ranges do not overlap.
+difference is only called better or worse if it exceeds the noise floor and the
+two ranges do not overlap.
 """
 
 import argparse
@@ -41,10 +42,16 @@ METRICS = [
     ("other_cpu_cores", None),
 ]
 
+# Identical builds differ by up to this much (see client_benchmarks.md).
+MIN_CHANGE = 0.02
+
 
 def verdict(before, after, higher_is_better):
     if higher_is_better is None or max(before) == min(before) == max(after) == min(after):
         return ""
+    change = abs(statistics.median(after) - statistics.median(before))
+    if change < MIN_CHANGE * abs(statistics.median(before)):
+        return "within noise"
     if max(before) < min(after):
         return "better" if higher_is_better else "worse"
     if max(after) < min(before):
