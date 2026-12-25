@@ -9,6 +9,7 @@
 
 use crate::engine::Engine;
 use crate::{Shared, socket, tls};
+use bytes::Bytes;
 use io_uring::types::{Fd, SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};
 use socket2::Socket;
@@ -26,13 +27,22 @@ const SQ_ENTRIES: u32 = 1024;
 const CQ_ENTRIES: u32 = 4 * BUFFERS as u32;
 const MAX_WAIT: Duration = Duration::from_secs(1);
 
-/// `user_data` of buffer returns. Receives carry their socket index.
+/// Packets handed to the kernel but not completed yet. When all slots are
+/// taken, the engine keeps the rest: that is the backpressure.
+const SENDS: usize = 1024;
+
+/// `user_data` of buffer returns. Receives carry their socket index and sends
+/// their slot plus `SEND`.
 const PROVIDE: u64 = u64::MAX;
+const SEND: u64 = 1 << 32;
 
 struct Worker {
     // Declared first: the ring must close before the memory it writes to goes.
     ring: IoUring,
     slab: Vec<u8>,
+    /// Contents of packets in flight; the kernel reads them until completion.
+    sending: Vec<Bytes>,
+    free_sends: Vec<usize>,
     sockets: Vec<Socket>,
     engine: Engine,
     completions: Vec<cqueue::Entry>,
@@ -70,6 +80,8 @@ impl Worker {
         let mut this = Self {
             ring,
             slab: vec![0; BUFFERS as usize * BUFFER_SIZE],
+            sending: vec![Bytes::new(); SENDS],
+            free_sends: (0..SENDS).collect(),
             engine: Engine::new(shared, config, clients, sockets.len()),
             sockets,
             completions: Vec::new(),
@@ -84,9 +96,12 @@ impl Worker {
     fn turn(&mut self) {
         let now = Instant::now();
         let more = self.engine.run_due(now);
-        while let Some((socket, packet)) = self.engine.poll_transmit(now) {
-            // A lost packet is QUIC's business; blocking here is backpressure.
-            let _ = self.sockets[socket].send(&packet);
+        while let Some(&slot) = self.free_sends.last() {
+            let Some((socket, packet)) = self.engine.poll_transmit(now) else {
+                break;
+            };
+            self.free_sends.pop();
+            self.send(slot, socket, packet);
         }
         let wait = match self.engine.next_deadline() {
             _ if more => Duration::ZERO,
@@ -108,6 +123,13 @@ impl Worker {
         if cqe.user_data() == PROVIDE {
             // Only failures are reported, and nothing can work without buffers.
             panic!("cannot provide buffers: error {}", -cqe.result());
+        }
+        if cqe.user_data() & SEND != 0 {
+            // A packet that could not be sent is lost: QUIC's business.
+            let slot = (cqe.user_data() - SEND) as usize;
+            self.sending[slot] = Bytes::new();
+            self.free_sends.push(slot);
+            return;
         }
         if let Some(id) = cqueue::buffer_select(cqe.flags()) {
             let start = id as usize * BUFFER_SIZE;
@@ -135,6 +157,13 @@ impl Worker {
         self.push(sqe);
     }
 
+    fn send(&mut self, slot: usize, socket: usize, packet: Bytes) {
+        let fd = Fd(self.sockets[socket].as_raw_fd());
+        let sqe = opcode::Send::new(fd, packet.as_ptr(), packet.len() as u32).build();
+        self.sending[slot] = packet;
+        self.push(sqe.user_data(SEND | slot as u64));
+    }
+
     /// Receive from a socket until further notice.
     fn receive(&mut self, socket: usize) {
         let fd = Fd(self.sockets[socket].as_raw_fd());
@@ -143,8 +172,9 @@ impl Worker {
     }
 
     fn push(&mut self, sqe: squeue::Entry) {
-        // SAFETY: entries only refer to `slab` and `sockets`, which live as
-        // long as the ring and never move.
+        // SAFETY: entries refer to `slab` and `sockets`, which live as long as
+        // the ring and never move, or to a packet that `sending` keeps alive
+        // until its completion.
         while unsafe { self.ring.submission().push(&sqe) }.is_err() {
             self.ring.submit().expect("io_uring submission failed");
         }
