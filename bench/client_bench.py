@@ -18,6 +18,7 @@ REFERENCE_SERVER = "c68c4e9ac33e68a53a118795f16e625a364e20c2"
 SHOWN = [
     "active_mean", "connect_failures", "connections_dropped", "scheduled_s", "tx_s", "fidelity", "missed_s",
     "lateness_p50_us", "lateness_p99_us", "rx_s", "rx_mbytes_s", "updates_s", "delivery_ratio",
+    "tx_delivery_ratio", "client_queue_ratio", "enqueue_errors",
     "latency_p50_ms", "latency_p99_ms", "client_cpu_cores", "client_busiest_thread",
     "client_cpu_us_per_datagram", "client_rss_mb", "client_kb_per_conn", "client_udp_rcvbuf_errors",
     "client_ctx_switches_s", "server_worker_cpu_cores", "server_busiest_worker",

@@ -9,6 +9,11 @@ pub const LATENCY_BOUNDS_MS: [u64; 20] = [
     1, 2, 5, 10, 20, 35, 50, 75, 100, 125, 150, 200, 300, 500, 750, 1000, 1500, 2000, 5000, 10000,
 ];
 
+/// Upper bounds (us) of the scheduling lateness buckets.
+pub const LATENESS_BOUNDS_US: [u64; 13] = [
+    100, 250, 500, 1000, 1500, 2000, 3000, 5000, 10_000, 20_000, 50_000, 100_000, 1_000_000,
+];
+
 #[derive(Default)]
 pub struct Counter(AtomicU64);
 
@@ -36,8 +41,16 @@ pub struct LoadMetrics {
     pub connected_total: Counter,
     /// Established connections lost without the client asking for it.
     pub dropped_total: Counter,
-    /// Offered load: paint requests sent.
+    /// Paints whose deadline has passed: the load we are supposed to offer.
+    pub scheduled: Counter,
+    /// Deadlines skipped because the generator was too far behind.
+    pub missed: Counter,
+    /// Offered load: paint requests accepted by the QUIC send queue.
     pub tx_pixels: Counter,
+    /// Paints that overflowed the QUIC send queue, which drops silently.
+    pub enqueue_errors: Counter,
+    /// Delay between a deadline and the actual send.
+    pub lateness: [Counter; LATENESS_BOUNDS_US.len() + 1],
     pub rx_datagrams: Counter,
     pub rx_bytes: Counter,
     /// Pixel updates received inside delta datagrams.
@@ -46,6 +59,11 @@ pub struct LoadMetrics {
     pub latency: [Counter; LATENCY_BOUNDS_MS.len() + 1],
     /// Own paints never seen back: rejected, lost, or already that color.
     pub paints_unseen: Counter,
+    /// For a sample of clients: datagrams that reached the QUIC connection...
+    pub sampled_quic_datagrams: Counter,
+    /// ...and how many of them the application got to read. The difference was
+    /// dropped by a full QUIC receive buffer.
+    pub sampled_read_datagrams: Counter,
 }
 
 impl LoadMetrics {
@@ -55,16 +73,28 @@ impl LoadMetrics {
         self.latency[bucket].add(1);
     }
 
+    pub fn record_lateness(&self, lateness: Duration) {
+        let us = lateness.as_micros() as u64;
+        let bucket = LATENESS_BOUNDS_US.partition_point(|&bound| bound < us);
+        self.lateness[bucket].add(1);
+    }
+
     fn header() -> String {
         // The first seven columns are what bench/plot_results.py reads.
         let mut header = String::from(
             "timestamp,active,failed,tx_pixels,tx_pps,rx_dgram_s,rx_mbps,\
-             connected_total,dropped_total,rx_datagrams,rx_bytes,rx_updates,paints_unseen",
+             connected_total,dropped_total,rx_datagrams,rx_bytes,rx_updates,paints_unseen,\
+             timestamp_ms,scheduled,missed,enqueue_errors,\
+             sampled_quic_datagrams,sampled_read_datagrams",
         );
         for bound in LATENCY_BOUNDS_MS {
             header.push_str(&format!(",latency_le_{bound}ms"));
         }
         header.push_str(",latency_gt");
+        for bound in LATENESS_BOUNDS_US {
+            header.push_str(&format!(",lateness_le_{bound}us"));
+        }
+        header.push_str(",lateness_gt");
         header
     }
 
@@ -79,9 +109,10 @@ impl LoadMetrics {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs();
+            .as_millis();
         let mut row = format!(
-            "{timestamp},{},{},{},{},{},{:.3},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{:.3},{},{},{},{},{},{},{timestamp},{},{},{},{},{}",
+            timestamp / 1000,
             self.active.get(),
             self.failed.get(),
             now[0],
@@ -94,8 +125,13 @@ impl LoadMetrics {
             now[2],
             self.rx_updates.get(),
             self.paints_unseen.get(),
+            self.scheduled.get(),
+            self.missed.get(),
+            self.enqueue_errors.get(),
+            self.sampled_quic_datagrams.get(),
+            self.sampled_read_datagrams.get(),
         );
-        for bucket in &self.latency {
+        for bucket in self.latency.iter().chain(&self.lateness) {
             row.push_str(&format!(",{}", bucket.get()));
         }
         row

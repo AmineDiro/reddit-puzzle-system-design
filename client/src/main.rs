@@ -5,11 +5,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{Instant, sleep, sleep_until};
 
 mod metrics;
+mod schedule;
 mod tls;
 mod wire;
 mod workload;
 
 use metrics::LoadMetrics;
+use schedule::Schedule;
 use workload::{Workload, WorkloadArgs};
 
 /// Load generator. The defaults reproduce the original fixed-pixel workload.
@@ -57,6 +59,9 @@ struct PendingPaint {
     sent: Instant,
 }
 
+/// Clients whose QUIC receive queue is checked for silent drops.
+const QUEUE_SAMPLE_CLIENTS: usize = 32;
+
 enum Outcome {
     /// The churn lifetime expired.
     Expired,
@@ -82,9 +87,11 @@ async fn simulate_user(
     sleep(workload.random_ms(0, args.max_conn_jitter)).await;
 
     // Kept across reconnects: a returning user is still in the same cycle.
-    let mut next_paint = workload
+    let first_paint = workload
         .first_wait(unix_ms())
         .map(|wait| paint_after.max(Instant::now()) + wait);
+    let mut schedule = Schedule::new(first_paint);
+    let sampled = client < QUEUE_SAMPLE_CLIENTS;
 
     loop {
         let connected = match endpoint.connect(addr, "localhost") {
@@ -97,8 +104,15 @@ async fn simulate_user(
                 metrics.active.add(1);
                 let lifetime = (args.churn_lifetime_ms > 0)
                     .then(|| Instant::now() + workload.random_ms(1, 2 * args.churn_lifetime_ms));
-                let outcome =
-                    run_session(&conn, &metrics, &mut workload, &mut next_paint, lifetime).await;
+                let outcome = run_session(
+                    &conn,
+                    &metrics,
+                    &mut workload,
+                    &mut schedule,
+                    lifetime,
+                    sampled,
+                )
+                .await;
                 metrics.active.sub(1);
                 match outcome {
                     Outcome::Expired => conn.close(0u32.into(), b""),
@@ -124,16 +138,17 @@ async fn run_session(
     conn: &quinn::Connection,
     metrics: &LoadMetrics,
     workload: &mut Workload,
-    next_paint: &mut Option<Instant>,
+    schedule: &mut Schedule,
     lifetime: Option<Instant>,
+    sampled: bool,
 ) -> Outcome {
     let mut pending: Option<PendingPaint> = None;
     // One timer, reset in place, serves both painting and churn.
     let far = Instant::now() + Duration::from_secs(365 * 86400);
-    let wake_at =
-        |next_paint: Option<Instant>| next_paint.into_iter().chain(lifetime).min().unwrap_or(far);
-    let timer = sleep_until(wake_at(*next_paint));
+    let wake_at = |paint: Option<Instant>| paint.into_iter().chain(lifetime).min().unwrap_or(far);
+    let timer = sleep_until(wake_at(schedule.next()));
     tokio::pin!(timer);
+    let mut quic_datagrams = 0;
 
     loop {
         tokio::select! {
@@ -141,6 +156,12 @@ async fn run_session(
                 let Ok(datagram) = datagram else { return Outcome::Lost };
                 metrics.rx_datagrams.add(1);
                 metrics.rx_bytes.add(datagram.len() as u64);
+                if sampled {
+                    let total = conn.stats().frame_rx.datagram;
+                    metrics.sampled_quic_datagrams.add(total - quic_datagrams);
+                    metrics.sampled_read_datagrams.add(1);
+                    quic_datagrams = total;
+                }
                 if let Some(entries) = wire::delta_entries(&datagram) {
                     metrics.rx_updates.add((datagram.len() / 5) as u64);
                     if let Some(paint) = &pending {
@@ -157,11 +178,25 @@ async fn run_session(
                 if lifetime.is_some_and(|end| end <= now) {
                     return Outcome::Expired;
                 }
+                let due = schedule.take_due(now, workload);
+                timer.as_mut().reset(wake_at(schedule.next()));
+                let Some(due) = due else { continue };
+                metrics.scheduled.add(1 + due.missed);
+                metrics.missed.add(due.missed);
+                metrics.record_lateness(due.lateness);
+
                 let pixel = workload.pixel();
-                if conn.send_datagram(wire::encode_paint(pixel)).is_err() {
+                let paint = wire::encode_paint(pixel);
+                // Quinn makes room by dropping the oldest unsent datagram.
+                let overflow = conn.datagram_send_buffer_space() < paint.len();
+                if conn.send_datagram(paint).is_err() {
                     return Outcome::Lost;
                 }
-                metrics.tx_pixels.add(1);
+                if overflow {
+                    metrics.enqueue_errors.add(1);
+                } else {
+                    metrics.tx_pixels.add(1);
+                }
                 // Track one paint at a time. At high paint rates most paints
                 // are skipped, which samples latency instead of biasing it.
                 if pending.as_ref().is_some_and(|p| p.sent.elapsed() > PAINT_VISIBLE_TIMEOUT) {
@@ -173,8 +208,6 @@ async fn run_session(
                     color: pixel.2,
                     sent: now,
                 });
-                *next_paint = workload.next_wait(unix_ms()).map(|wait| now + wait);
-                timer.as_mut().reset(wake_at(*next_paint));
             }
         }
     }

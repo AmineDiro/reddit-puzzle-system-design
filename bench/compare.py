@@ -31,6 +31,8 @@ METRICS = [
     ("lateness_p99_us", False),
     ("rx_s", None),
     ("delivery_ratio", True),
+    ("tx_delivery_ratio", True),
+    ("client_queue_ratio", True),
     ("latency_p50_ms", False),
     ("latency_p99_ms", False),
     ("client_udp_rcvbuf_errors", False),

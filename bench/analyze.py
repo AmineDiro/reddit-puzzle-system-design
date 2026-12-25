@@ -167,6 +167,8 @@ def analyze(run_dir, config):
             "connections_dropped": c.get("dropped_total"),
             "connects_s": per_sec("connected_total"),
             "scheduled_s": per_sec("scheduled"),
+            # Of the datagrams QUIC received, the share the application read.
+            "client_queue_ratio": ratio(c.get("sampled_read_datagrams"), c.get("sampled_quic_datagrams")),
             "tx_s": per_sec("tx_pixels"),
             "missed_s": per_sec("missed"),
             "enqueue_errors": c.get("enqueue_errors"),
@@ -214,6 +216,7 @@ def analyze(run_dir, config):
     for name, delta in s.items():
         if name not in ("timestamp_ms", "worker") and not name.endswith("_max"):
             metrics[f"server_{name}_s"] = delta / server_secs
+    metrics["tx_delivery_ratio"] = ratio(metrics["server_pixels_received_s"], metrics["tx_s"])
     deltas_sent = s.get("dgram_enqueued")
     metrics["delivery_ratio"] = ratio(ratio(c["rx_datagrams"], secs), ratio(deltas_sent, server_secs))
     metrics["server_cpu_us_per_update"] = ratio(

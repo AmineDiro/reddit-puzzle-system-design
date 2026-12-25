@@ -79,30 +79,33 @@ impl Workload {
         })
     }
 
-    /// Delay before the first paint, or `None` to never paint.
+    /// Delay from `unix_ms` to the first paint, or `None` to never paint.
     pub fn first_wait(&mut self, unix_ms: u64) -> Option<Duration> {
         match self.args.timing {
+            Timing::Idle => None,
             // Spread the first paints over a full cycle: starting right after
             // the handshake would copy the ramp-up shape into every cycle.
+            Timing::Interval => Some(self.random_ms(0, self.args.max_pixel_wait)),
             Timing::Cooldown => Some(self.random_ms(0, self.args.cooldown_ms)),
-            _ => self.next_wait(unix_ms),
-        }
-    }
-
-    /// Delay between two paints, or `None` to never paint.
-    pub fn next_wait(&mut self, unix_ms: u64) -> Option<Duration> {
-        let args = &self.args;
-        match args.timing {
-            Timing::Idle => None,
-            Timing::Interval => Some(self.random_ms(args.min_pixel_wait, args.max_pixel_wait)),
-            Timing::Cooldown => {
-                Some(self.random_ms(args.cooldown_ms, args.cooldown_ms + COOLDOWN_SLACK_MS))
-            }
             Timing::Burst => {
-                let period = args.burst_period_ms.max(1);
+                let period = self.args.burst_period_ms.max(1);
                 Some(Duration::from_millis(period - unix_ms % period))
             }
         }
+    }
+
+    /// Time from one scheduled paint to the next.
+    pub fn interval(&mut self) -> Duration {
+        let args = &self.args;
+        let interval = match args.timing {
+            Timing::Idle => Duration::MAX,
+            Timing::Interval => self.random_ms(args.min_pixel_wait, args.max_pixel_wait),
+            Timing::Cooldown => {
+                self.random_ms(args.cooldown_ms, args.cooldown_ms + COOLDOWN_SLACK_MS)
+            }
+            Timing::Burst => Duration::from_millis(args.burst_period_ms),
+        };
+        interval.max(Duration::from_millis(1))
     }
 
     pub fn pixel(&mut self) -> (u16, u16, u8) {
@@ -194,7 +197,7 @@ mod tests {
             let mut w = Workload::new(args(Pixels::Uniform, Timing::Cooldown), 1, "a", client);
             let wait = w.first_wait(0).unwrap().as_millis() as usize;
             counts[wait / 75_000] += 1;
-            assert!(w.next_wait(0).unwrap() >= Duration::from_secs(300));
+            assert!(w.interval() >= Duration::from_secs(300));
             counts
         });
         assert!(
@@ -206,8 +209,8 @@ mod tests {
     #[test]
     fn bursts_align_to_the_wall_clock() {
         let mut w = Workload::new(args(Pixels::Uniform, Timing::Burst), 1, "a", 0);
-        assert_eq!(w.next_wait(12_345), Some(Duration::from_millis(7_655)));
-        assert_eq!(w.next_wait(20_000), Some(Duration::from_millis(10_000)));
+        assert_eq!(w.first_wait(12_345), Some(Duration::from_millis(7_655)));
+        assert_eq!(w.interval(), Duration::from_millis(10_000));
     }
 
     #[test]
