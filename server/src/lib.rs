@@ -7,6 +7,7 @@ pub mod cooldown;
 pub mod delta;
 pub mod master;
 pub mod paint;
+pub mod snapshot;
 pub mod spsc;
 pub mod stats;
 pub mod time;

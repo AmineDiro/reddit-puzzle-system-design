@@ -1,5 +1,5 @@
 use crate::cid::Cid;
-use crate::connections::Connections;
+use crate::connections::{Connections, Session};
 use crate::const_settings::{
     DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS,
     QUIC_INITIAL_MAX_DATA, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
@@ -10,6 +10,7 @@ use crate::master::PixelWrite;
 use quiche::{Connection, RecvInfo};
 use rand::Rng;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 pub struct TransportState {
     pub connections: Connections,
@@ -20,7 +21,10 @@ pub struct TransportState {
     /// Scratch space for parsing pixel datagrams to avoid per-packet allocations.
     pub pixels_scratch: Vec<PixelWrite>,
 
-    /// Datagrams received that are not a paint request.
+    /// Users waiting for a snapshot. May hold users who are gone.
+    pub awaiting_snapshot: Vec<u32>,
+
+    /// Datagrams received that are neither a paint nor a snapshot request.
     pub malformed_datagrams: u64,
 }
 
@@ -64,6 +68,7 @@ impl TransportState {
             connections: Connections::new(MAX_CONNECTIONS_PER_WORKER),
             config,
             pixels_scratch: Vec::with_capacity(128), // Plenty for any single QUIC packet
+            awaiting_snapshot: Vec::new(),
             malformed_datagrams: 0,
         }
     }
@@ -98,26 +103,44 @@ impl TransportState {
         }
     }
 
+    /// Collect the paints a client sent. Returns whether it needs a snapshot
+    /// that has not been requested yet.
     fn process_datagrams_internal(
-        conn: &mut Connection,
+        session: &mut Session,
         scratch: &mut Vec<PixelWrite>,
         malformed: &mut u64,
-    ) {
+    ) -> bool {
         scratch.clear();
+        let conn = &mut session.conn;
         if !conn.is_established() {
-            return;
+            return false;
         }
+        let mut needs_snapshot = !std::mem::replace(&mut session.greeted, true);
 
         let mut dgram_buf = [0; DGRAM_MAX_SEND_SIZE];
         while let Ok(len) = conn.dgram_recv(&mut dgram_buf) {
             if let Some((x, y, color)) = protocol::decode_paint(&dgram_buf[..len]) {
                 scratch.push(PixelWrite { x, y, color });
+            } else if dgram_buf[..len] == protocol::RESYNC {
+                needs_snapshot = true;
             } else {
                 *malformed += 1;
                 #[cfg(feature = "debug-logs")]
                 println!("Received a malformed datagram of {} bytes", len);
             }
         }
+        needs_snapshot && session.snapshot.want()
+    }
+
+    /// Give `snapshot` to everyone who waits for one. Returns to how many.
+    pub fn offer_snapshot(&mut self, snapshot: &Arc<[u8]>) -> u64 {
+        let mut count = 0;
+        for user_id in self.awaiting_snapshot.drain(..) {
+            if let Some(session) = self.connections.get_mut(user_id) {
+                count += session.snapshot.offer(snapshot) as u64;
+            }
+        }
+        count
     }
 
     pub fn handle_incoming(
@@ -129,16 +152,18 @@ impl TransportState {
         let hdr = quiche::Header::from_slice(buf, quiche::MAX_CONN_ID_LEN).ok()?;
 
         let user_id = self.find_or_accept(&hdr.dcid, hdr.ty, local, peer)?;
-        let conn = &mut self.connections.get_mut(user_id)?.conn;
+        let session = self.connections.get_mut(user_id)?;
         let scratch = &mut self.pixels_scratch;
 
         let recv_info = RecvInfo {
             from: peer,
             to: local,
         };
-        let _ = conn.recv(buf, recv_info);
+        let _ = session.conn.recv(buf, recv_info);
 
-        Self::process_datagrams_internal(conn, scratch, &mut self.malformed_datagrams);
+        if Self::process_datagrams_internal(session, scratch, &mut self.malformed_datagrams) {
+            self.awaiting_snapshot.push(user_id);
+        }
 
         if scratch.is_empty() {
             None
@@ -153,7 +178,13 @@ impl TransportState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::const_settings::BROADCAST_CHUNK_SIZE;
+    use crate::canvas::Canvas;
+    use crate::const_settings::{BROADCAST_CHUNK_SIZE, CANVAS_SIZE};
+    use crate::updates::{Publisher, UpdateLog};
+    use protocol::{Encoding, Message, Tracker};
+    use rand::{SeedableRng, rngs::StdRng};
+    use std::collections::HashMap;
+    use std::time::Duration;
 
     fn addr(last: u8, port: u16) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, last], port))
@@ -181,12 +212,15 @@ mod tests {
             .unwrap();
         config.verify_peer(false);
         config.enable_dgram(true, 100, 100);
+        config.set_initial_max_data(256 * 1024);
+        config.set_initial_max_stream_data_uni(128 * 1024);
+        config.set_initial_max_streams_uni(4);
         let scid = vec![port as u8; cid_len];
         let scid = quiche::ConnectionId::from_ref(&scid);
         let (client, server_addr) = (addr(1, port), addr(2, 4433));
         let mut conn = quiche::connect(None, &scid, client, server_addr, &mut config).unwrap();
         for _ in 0..10 {
-            exchange(server, &mut conn, client, server_addr);
+            exchange(server, &mut conn, client, server_addr, || false);
         }
         assert!(conn.is_established());
         conn
@@ -197,14 +231,16 @@ mod tests {
         conn: &mut Connection,
         client: SocketAddr,
         server_addr: SocketAddr,
+        mut lost: impl FnMut() -> bool,
     ) {
         let mut buf = [0; 1500];
         while let Ok((len, _)) = conn.send(&mut buf) {
             server.handle_incoming(&mut buf[..len], client, server_addr);
         }
         for (_, session) in server.connections.iter_mut() {
+            session.snapshot.advance(&mut session.conn);
             while let Ok((len, info)) = session.conn.send(&mut buf) {
-                if info.to == client {
+                if info.to == client && !lost() {
                     let info = RecvInfo {
                         from: server_addr,
                         to: client,
@@ -223,7 +259,13 @@ mod tests {
         for (_, session) in server.connections.iter_mut() {
             assert_eq!(session.conn.dgram_send(&chunk), Ok(()));
         }
-        exchange(&mut server, &mut client, addr(1, 1000), addr(2, 4433));
+        exchange(
+            &mut server,
+            &mut client,
+            addr(1, 1000),
+            addr(2, 4433),
+            || false,
+        );
         let mut buf = [0; 1500];
         assert_eq!(client.dgram_recv(&mut buf), Ok(BROADCAST_CHUNK_SIZE));
     }
@@ -234,7 +276,13 @@ mod tests {
         let mut client = connect(&mut server, 1000, 8);
         assert_eq!(server.connections.len(), 1);
         client.close(true, 0, b"").unwrap();
-        exchange(&mut server, &mut client, addr(1, 1000), addr(2, 4433));
+        exchange(
+            &mut server,
+            &mut client,
+            addr(1, 1000),
+            addr(2, 4433),
+            || false,
+        );
         // The server drains before it forgets the connection.
         for (_, session) in server.connections.iter_mut() {
             let conn = &mut session.conn;
@@ -246,5 +294,126 @@ mod tests {
         server.connections.remove_closed(|id| forgotten.push(id));
         assert_eq!(forgotten, [0]);
         assert!(server.connections.is_empty());
+    }
+
+    /// Every kind of recovery at once: the snapshot on joining, lost deltas,
+    /// a lost last delta, and lost pieces of a stream larger than its window.
+    #[test]
+    fn a_client_converges_despite_packet_loss() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut server = server();
+        let log = Arc::new(UpdateLog::default());
+        let mut publisher = Publisher::new(log.clone(), Encoding::Compact);
+        let mut canvas = Canvas::new();
+        for _ in 0..60_000 {
+            let (x, y) = (rng.gen_range(0..1000), rng.gen_range(0..1000));
+            canvas.set_pixel(x, y, rng.r#gen());
+        }
+        publisher.publish(&mut canvas); // before the client joins
+
+        let mut client = connect(&mut server, 1000, 8);
+        assert_eq!(server.awaiting_snapshot, [0]);
+        let mut replica = vec![0; CANVAS_SIZE];
+        let mut tracker: Tracker<Vec<(u32, u8)>> = Tracker::new(0);
+        let (mut streams, mut snapshots, mut losses) = (HashMap::new(), 0, 0);
+        let (mut seen, mut updates, mut buf) = (1, Vec::new(), vec![0; 65_536]);
+
+        // Paint for 100 rounds, then let the client catch up. Tracker time
+        // runs faster than real time, which QUIC needs for its own timers.
+        for round in 0.. {
+            assert!(round < 5_000, "the client did not converge");
+            let now_ms = round * 20;
+            if round < 100 {
+                for _ in 0..500 {
+                    let (x, y) = (rng.gen_range(0..1000), rng.gen_range(0..1000));
+                    canvas.set_pixel(x, y, rng.r#gen());
+                }
+            } else if tracker.is_synced() && replica == canvas.pixels() {
+                break;
+            }
+            if !server.awaiting_snapshot.is_empty() {
+                log.request_snapshot();
+            }
+            publisher.publish(&mut canvas);
+            log.since(seen, &mut updates);
+            for update in updates.drain(..) {
+                seen = update.version;
+                let session = server.connections.get_mut(0).unwrap();
+                for datagram in update
+                    .deltas
+                    .datagrams()
+                    .chain(update.heartbeat.as_ref().map(|h| &h[..]))
+                {
+                    let _ = session.conn.dgram_send(datagram);
+                }
+                if let Some(snapshot) = &update.snapshot {
+                    server.offer_snapshot(snapshot);
+                }
+            }
+            exchange(
+                &mut server,
+                &mut client,
+                addr(1, 1000),
+                addr(2, 4433),
+                || {
+                    let lost = rng.gen_bool(0.05);
+                    losses += lost as u32;
+                    lost
+                },
+            );
+            std::thread::sleep(Duration::from_millis(1));
+            for conn in [
+                &mut client,
+                &mut server.connections.get_mut(0).unwrap().conn,
+            ] {
+                if conn.timeout() == Some(Duration::ZERO) {
+                    conn.on_timeout();
+                }
+            }
+
+            let mut apply = |entries: Vec<(u32, u8)>, replica: &mut Vec<u8>| {
+                entries
+                    .iter()
+                    .for_each(|&(i, color)| replica[i as usize] = color)
+            };
+            while let Ok(len) = client.dgram_recv(&mut buf) {
+                match protocol::parse(&buf[..len]).unwrap() {
+                    Message::Delta {
+                        sequence,
+                        encoding,
+                        entries,
+                    } => {
+                        let entries = encoding.read(entries).collect();
+                        tracker.delta(now_ms, sequence, entries, |e| apply(e, &mut replica));
+                    }
+                    Message::Heartbeat { next } => tracker.heartbeat(now_ms, next),
+                }
+            }
+            for id in client.readable() {
+                let data: &mut Vec<u8> = streams.entry(id).or_default();
+                while let Ok((len, finished)) = client.stream_recv(id, &mut buf) {
+                    data.extend_from_slice(&buf[..len]);
+                    if !finished {
+                        continue;
+                    }
+                    let (next, runs) = data.split_first_chunk().unwrap();
+                    let next = u32::from_le_bytes(*next);
+                    snapshots += 1;
+                    if tracker.accepts(next) {
+                        protocol::decode_runs(runs, &mut replica).unwrap();
+                        tracker.snapshot(now_ms, next, |e| apply(e, &mut replica));
+                    }
+                    break;
+                }
+            }
+            if tracker.should_request(now_ms) {
+                client.dgram_send(&protocol::RESYNC).unwrap();
+            }
+        }
+        assert!(
+            losses > 0 && snapshots > 1,
+            "{losses} losses, {snapshots} snapshots"
+        );
+        assert_eq!(server.malformed_datagrams, 0);
     }
 }

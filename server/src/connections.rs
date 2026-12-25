@@ -4,11 +4,15 @@
 //! including the passes over all connections, uses the slots directly.
 
 use crate::cid::Cid;
+use crate::snapshot::SnapshotSender;
 use quiche::Connection;
 use rustc_hash::FxHashMap;
 
 pub struct Session {
     pub conn: Connection,
+    pub snapshot: SnapshotSender,
+    /// The handshake is done and the first snapshot was requested.
+    pub greeted: bool,
     /// The connection id we chose, and the one the client used before that.
     ids: [Cid; 2],
 }
@@ -50,7 +54,12 @@ impl Connections {
         if self.is_full() {
             return None;
         }
-        let session = Some(Box::new(Session { conn, ids }));
+        let session = Some(Box::new(Session {
+            conn,
+            snapshot: SnapshotSender::default(),
+            greeted: false,
+            ids,
+        }));
         let slot = match self.free.pop() {
             Some(slot) => {
                 self.slots[slot as usize] = session;

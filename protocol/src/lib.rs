@@ -11,7 +11,6 @@
 //! delta      [encoding: u8] [sequence: u32] [entries...]
 //! heartbeat  [0x10]         [next sequence: u32]
 //! snapshot   [next sequence: u32] [RLE runs: (length: u8, color: u8)...]
-//! runs       [0x20] [RLE runs...]
 //! RESYNC     [0xff]
 //! paint      [x: u16] [y: u16] [color: u8]
 //! ```
@@ -23,9 +22,6 @@ pub use tracker::Tracker;
 pub const HEADER_LEN: usize = 5;
 pub const RESYNC: [u8; 1] = [0xff];
 const HEARTBEAT: u8 = 0x10;
-/// Starts a piece of a periodic full canvas in a datagram. It has no number,
-/// so clients that follow the sequence ignore it.
-pub const RUNS: u8 = 0x20;
 
 /// How a changed pixel is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

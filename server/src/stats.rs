@@ -113,9 +113,10 @@ counters! {
         rx_errors,
         tx_errors,
         tx_pool_exhausted,
-        full_broadcasts,
-        /// Size of full broadcasts, counted once per broadcast.
-        full_broadcast_bytes,
+        /// Snapshots started, one per client that needed one.
+        snapshots_sent,
+        snapshot_bytes_sent,
+        heartbeats,
         delta_broadcasts,
         /// Size of delta broadcasts, counted once per broadcast.
         delta_broadcast_bytes,

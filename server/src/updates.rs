@@ -4,12 +4,12 @@
 //! and only copy its datagrams into the queues of their connections.
 
 use crate::canvas::Canvas;
-use crate::const_settings::{CANVAS_SIZE, FULL_BROADCAST_INTERVAL};
+use crate::const_settings::{CANVAS_SIZE, FIRST_HEARTBEAT, HEARTBEAT_INTERVAL};
 use crate::delta::Deltas;
 use crate::master::rle_compress;
 use protocol::Encoding;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Updates kept for workers that fall behind. One that misses more leaves a
@@ -22,14 +22,19 @@ pub struct Update {
     pub version: u64,
     /// What changed since the previous one; may be empty.
     pub deltas: Deltas,
-    /// Now and then, the RLE runs of the whole canvas instead.
-    pub full: Option<Box<[u8]>>,
+    /// Sent when nothing has changed for a while, so that clients notice if
+    /// they lost the last delta.
+    pub heartbeat: Option<[u8; protocol::HEADER_LEN]>,
+    /// The canvas including `deltas`, if someone asked: the number of the next
+    /// delta, then RLE runs.
+    pub snapshot: Option<Arc<[u8]>>,
 }
 
 #[derive(Default)]
 pub struct UpdateLog {
     version: AtomicU64,
     recent: Mutex<VecDeque<Arc<Update>>>,
+    snapshot_wanted: AtomicBool,
 }
 
 impl UpdateLog {
@@ -42,6 +47,11 @@ impl UpdateLog {
         }
         let recent = self.recent.lock().unwrap();
         out.extend(recent.iter().filter(|u| u.version > seen).cloned());
+    }
+
+    /// Ask for a snapshot in an update published after this call.
+    pub fn request_snapshot(&self) {
+        self.snapshot_wanted.store(true, Ordering::Release);
     }
 
     fn push(&self, update: Update) {
@@ -62,6 +72,8 @@ pub struct Publisher {
     encoding: Encoding,
     version: u64,
     next_sequence: u32,
+    /// Publications since something changed.
+    quiet: u64,
     /// Room for the worst case, two bytes per pixel.
     runs: Box<[u8]>,
 }
@@ -73,27 +85,39 @@ impl Publisher {
             encoding,
             version: 0,
             next_sequence: 0,
+            quiet: 0,
             runs: vec![0; CANVAS_SIZE * 2].into_boxed_slice(),
         }
     }
 
-    /// Publish what changed since the last call. Returns the size of the full
-    /// canvas if this publication holds one.
+    /// Publish what changed since the last call. Returns the size of the
+    /// snapshot if somebody asked for one.
     pub fn publish(&mut self, canvas: &mut Canvas) -> Option<usize> {
         self.version += 1;
         let mut deltas = Deltas::default();
         self.next_sequence =
             deltas.encode(self.encoding, self.next_sequence, canvas.take_changes());
-        let full = self.version == 1 || self.version.is_multiple_of(FULL_BROADCAST_INTERVAL);
-        let full = full.then(|| {
+        let next = self.next_sequence;
+        self.quiet = if deltas.is_empty() { self.quiet + 1 } else { 0 };
+        let heartbeat = self.quiet == FIRST_HEARTBEAT
+            || (self.quiet > 0 && self.quiet.is_multiple_of(HEARTBEAT_INTERVAL));
+
+        // Read before the canvas is encoded: whoever asks later gets the next.
+        let wanted = self.log.snapshot_wanted.swap(false, Ordering::AcqRel);
+        let snapshot = wanted.then(|| {
             let len = rle_compress(canvas.pixels(), &mut self.runs);
-            Box::from(&self.runs[..len])
+            let bytes = next
+                .to_le_bytes()
+                .into_iter()
+                .chain(self.runs[..len].iter().copied());
+            Arc::from_iter(bytes)
         });
-        let len = full.as_ref().map(|runs: &Box<[u8]>| runs.len());
+        let len = snapshot.as_ref().map(|bytes: &Arc<[u8]>| bytes.len());
         self.log.push(Update {
             version: self.version,
             deltas,
-            full,
+            heartbeat: heartbeat.then(|| protocol::heartbeat(next)),
+            snapshot,
         });
         len
     }
@@ -149,17 +173,38 @@ mod tests {
     }
 
     #[test]
-    fn full_canvases_match_the_pixels() {
+    fn snapshots_come_on_demand_and_match_the_canvas() {
         let (mut canvas, log, mut publisher) = setup();
         canvas.set_pixel(10, 10, 255);
+        assert_eq!(publisher.publish(&mut canvas), None);
+        canvas.set_pixel(11, 10, 254);
+        log.request_snapshot();
+        log.request_snapshot();
         let size = publisher.publish(&mut canvas).unwrap();
         assert_eq!(publisher.publish(&mut canvas), None);
-        let updates = since(&log, 0);
-        let runs = updates[0].full.as_ref().unwrap();
-        assert_eq!(runs.len(), size);
+        let updates = since(&log, 1);
+        let snapshot = updates[0].snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.len(), size);
+        let (next, runs) = snapshot.split_at(4);
+        assert_eq!(next, [2, 0, 0, 0]); // deltas 0 and 1 are included
         let mut decoded = vec![9; CANVAS_SIZE];
         protocol::decode_runs(runs, &mut decoded).unwrap();
         assert!(decoded == canvas.pixels());
+    }
+
+    #[test]
+    fn heartbeats_follow_the_last_change() {
+        let (mut canvas, log, mut publisher) = setup();
+        canvas.set_pixel(0, 0, 1);
+        publisher.publish(&mut canvas);
+        for _ in 0..HISTORY - 1 {
+            publisher.publish(&mut canvas);
+        }
+        let updates = since(&log, 1);
+        let beats: Vec<_> = updates.iter().filter(|u| u.heartbeat.is_some()).collect();
+        assert_eq!(beats[0].version, 1 + FIRST_HEARTBEAT);
+        assert_eq!(beats[0].heartbeat, Some(protocol::heartbeat(1)));
+        assert_eq!(beats[1].version, 1 + HEARTBEAT_INTERVAL);
     }
 
     #[test]

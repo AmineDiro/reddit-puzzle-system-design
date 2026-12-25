@@ -1,7 +1,7 @@
 use crate::const_settings::{
-    BROADCAST_CHUNK_SIZE, CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE, IO_URING_BGID,
-    IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE,
-    SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY, WORKER_MAX_WAIT_MS,
+    CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS,
+    IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE,
+    TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY, WORKER_MAX_WAIT_MS,
 };
 use crate::master::PixelWrite;
 use crate::paint::{Outcome, PaintGate};
@@ -38,8 +38,6 @@ pub struct WorkerCore {
     tx_items: Box<[TxItem]>,
     tx_free_indices: Vec<usize>,
     msghdr: Box<libc::msghdr>,
-    /// One chunk of a full canvas with its marker.
-    runs: Vec<u8>,
     last_broadcast_ms: Option<u64>,
     stats: Arc<WorkerStats>,
 }
@@ -207,7 +205,6 @@ impl WorkerCore {
                 msghdr.msg_controllen = MSG_CONTROL_LEN as _; // Enough for IP_PKTINFO
                 msghdr
             }),
-            runs: Vec::with_capacity(BROADCAST_CHUNK_SIZE),
             last_broadcast_ms: None,
             stats,
         }
@@ -296,6 +293,8 @@ impl WorkerCore {
         let Some(latest) = self.news.last() else {
             return;
         };
+        // After a long stall, the update with our snapshot may be gone.
+        let missed_some = self.news[0].version > self.last_version + 1;
         self.last_version = latest.version;
 
         let now_ms = crate::time::CLOCK.now_ms();
@@ -309,27 +308,25 @@ impl WorkerCore {
         let mut news = std::mem::take(&mut self.news);
         for update in news.drain(..) {
             self.broadcast_deltas(&update);
-            if let Some(runs) = &update.full {
-                self.broadcast_full_canvas(runs);
+            if let Some(heartbeat) = &update.heartbeat {
+                self.stats.heartbeats.inc();
+                for (_, session) in self.transport.connections.iter_mut() {
+                    count_enqueue(&self.stats, session.conn.dgram_send(heartbeat));
+                }
             }
+            // It contains the deltas so far; everything later is still queued
+            // for every connection. So a client can always continue from it.
+            if let Some(snapshot) = &update.snapshot {
+                let count = self.transport.offer_snapshot(snapshot);
+                self.stats.snapshots_sent.add(count);
+                let bytes = count * snapshot.len() as u64;
+                self.stats.snapshot_bytes_sent.add(bytes);
+            }
+        }
+        if missed_some && !self.transport.awaiting_snapshot.is_empty() {
+            self.updates.request_snapshot();
         }
         self.news = news; // keep the allocation
-    }
-
-    #[cfg(target_os = "linux")]
-    fn broadcast_full_canvas(&mut self, runs: &[u8]) {
-        self.stats.full_broadcasts.inc();
-        self.stats.full_broadcast_bytes.add(runs.len() as u64);
-
-        // Runs take two bytes, so leave an even number after the marker.
-        for chunk in runs.chunks(BROADCAST_CHUNK_SIZE - 2) {
-            self.runs.clear();
-            self.runs.push(protocol::RUNS);
-            self.runs.extend_from_slice(chunk);
-            for (_, session) in self.transport.connections.iter_mut() {
-                count_enqueue(&self.stats, session.conn.dgram_send(&self.runs));
-            }
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -361,10 +358,11 @@ impl WorkerCore {
         self.stats.udp_rx_packets.inc();
         self.stats.udp_rx_bytes.add(frame.payload.len() as u64);
 
-        if let Some((user_id, pixels)) =
+        let waiting = self.transport.awaiting_snapshot.len();
+        let paints =
             self.transport
-                .handle_incoming(frame.payload, frame.peer_addr, frame.local_addr)
-        {
+                .handle_incoming(frame.payload, frame.peer_addr, frame.local_addr);
+        if let Some((user_id, pixels)) = paints {
             for &pixel in pixels {
                 self.stats.pixels_received.inc();
                 match self.gate.paint(user_id, pixel, &self.master_queue) {
@@ -374,6 +372,9 @@ impl WorkerCore {
                     Outcome::QueueFull => self.stats.spsc_dropped.inc(),
                 }
             }
+        }
+        if self.transport.awaiting_snapshot.len() > waiting {
+            self.updates.request_snapshot();
         }
     }
 
@@ -406,6 +407,7 @@ impl WorkerCore {
             if self.tx_free_indices.is_empty() {
                 self.stats.tx_pool_exhausted.inc();
             }
+            session.snapshot.advance(&mut session.conn);
             while let Some(idx) = self.tx_free_indices.pop() {
                 let item = &mut self.tx_items[idx];
                 match session.conn.send(&mut item.buf) {

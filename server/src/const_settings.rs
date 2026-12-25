@@ -80,9 +80,11 @@ pub const BROADCAST_CHUNK_SIZE: usize = 1150;
 /// How often the master publishes what changed (milliseconds).
 pub const BROADCAST_INTERVAL_MS: u64 = 100;
 
-/// Send a full (RLE-compressed) canvas every N broadcasts instead of a diff.
-/// 60 × 100ms = every 6 seconds.
-pub const FULL_BROADCAST_INTERVAL: u64 = 60;
+/// Quiet publications after which clients get a heartbeat with the number of
+/// the next delta, so that they notice if the last one was lost: once after
+/// 1 second, then every 5 seconds (in units of `BROADCAST_INTERVAL_MS`).
+pub const FIRST_HEARTBEAT: u64 = 10;
+pub const HEARTBEAT_INTERVAL: u64 = 50;
 
 // ---------------------------------------------------------------------------
 // Cooldown Bitset  (derived from MAX_CONNECTIONS_PER_WORKER)
@@ -156,8 +158,7 @@ pub const TAG_OUTGOING_UDP: u64 = 2;
 ///   conn.send() call → 1 TxItem. So MAX_CONNECTIONS_PER_WORKER covers a
 ///   full diff flush without running out of items.
 ///
-///   During a full RLE broadcast (rare, every FULL_BROADCAST_INTERVAL), each
-///   connection may produce many more sends. TX items are recycled as CQEs
+///   A snapshot needs many more sends. TX items are recycled as CQEs
 ///   complete, so the flush loop naturally throttles itself when items run out.
 pub const TX_CAPACITY: usize = MAX_CONNECTIONS_PER_WORKER;
 
@@ -223,11 +224,9 @@ pub const QUIC_INITIAL_MAX_STREAMS_UNI: u64 = 100;
 /// Datagram send and receive queue depth inside quiche.
 ///
 /// Heuristic: must hold all chunks of one broadcast round per connection.
-///   Diff broadcast: typically 1-5 chunks (well under 1000).
-///   Full broadcast: worst case CANVAS_SIZE*2/BROADCAST_CHUNK_SIZE ≈ 1667 chunks.
-///   But dgram_send is best-effort (errors ignored), so overflow just drops
-///   late chunks — the next full broadcast will resync. 1000 covers all
-///   diffs and most practical full broadcasts.
+///   A round is typically 1-5 datagrams. dgram_send is best-effort: if a
+///   client cannot keep up, the overflow is dropped, the client sees the gap
+///   and asks for a snapshot.
 pub const QUIC_DGRAM_QUEUE_LEN: usize = 1000;
 
 // ---------------------------------------------------------------------------

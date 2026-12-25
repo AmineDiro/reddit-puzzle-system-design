@@ -68,5 +68,5 @@ One process, `N` network workers, one canvas writer. Blue is the ingress path (p
   - *Why*: a single writer removes write races, so the canvas needs no locks or per-pixel atomics.
 - **Updates**: the master notes which pixels change. Every 100 ms it encodes them once into numbered datagrams of at most 1,150 bytes and publishes these to all workers, which share them and never copy the canvas. A changed pixel takes 4 bytes: a 24-bit index and an 8-bit color (`--encoding wide` and `palette16` use 5 and 3).
   - *Why*: finding and encoding changes happens once rather than once per worker, and costs what changed rather than a pass over a million pixels. A chunk plus QUIC overhead fits the 1,200-byte UDP payload every QUIC path supports.
-- **Full canvas**: every 60th update also carries the whole canvas, RLE-compressed. Run detection uses AVX2 or SSE2 on x86-64.
-  - *Why*: datagrams are unreliable, so the periodic full canvas lets clients recover from lost updates.
+- **Snapshots on demand**: a client gets the whole canvas, RLE-compressed on a reliable QUIC stream, when it joins and when it reports a gap in the numbers. The snapshot says which updates it already contains. Workers that need one ask the master, which encodes at most one per update for all of them. After a second without changes a heartbeat carries the next number.
+  - *Why*: datagrams are unreliable, but only clients that lost one need the whole canvas. A heartbeat reveals the loss of the very last update. Run detection uses AVX2 or SSE2 on x86-64.
