@@ -1,21 +1,23 @@
 use clap::Parser;
 use core_affinity::CoreId;
-use quinn::Endpoint;
+use quinn::{Connection, Endpoint};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep, timeout};
 
 mod metrics;
 mod schedule;
 mod socket;
 mod tls;
+mod tx;
 mod wire;
 mod workload;
 
 use metrics::LoadMetrics;
 use schedule::Schedule;
 use socket::BufferArgs;
+use tx::{PendingPaint, TxScheduler};
 use workload::{Workload, WorkloadArgs};
 
 /// Load generator. The defaults reproduce the original fixed-pixel workload.
@@ -59,24 +61,8 @@ struct Args {
     metrics_dir: String,
 }
 
-/// Stop waiting for an own paint to show up after this long.
-const PAINT_VISIBLE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// An own paint that has not been broadcast back yet.
-struct PendingPaint {
-    index: u32,
-    color: u8,
-    sent: Instant,
-}
-
 /// Clients whose QUIC receive queue is checked for silent drops.
 const QUEUE_SAMPLE_CLIENTS: usize = 32;
-
-enum Outcome {
-    /// The churn lifetime expired.
-    Expired,
-    Lost,
-}
 
 fn unix_ms() -> u64 {
     SystemTime::now()
@@ -91,19 +77,21 @@ struct Shared {
     addr: SocketAddr,
     paint_after: Instant,
     metrics: Arc<LoadMetrics>,
+    tx: TxScheduler,
 }
 
 async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
     let args = &shared.args;
     let metrics = &shared.metrics;
     let mut workload = Workload::new(args.workload, args.seed, &args.id, client);
+    let mut random = workload.connection_stream();
     sleep(workload.random_ms(0, args.max_conn_jitter)).await;
 
     // Kept across reconnects: a returning user is still in the same cycle.
     let first_paint = workload
         .first_wait(unix_ms())
         .map(|wait| shared.paint_after.max(Instant::now()) + wait);
-    let mut schedule = Schedule::new(first_paint);
+    let (id, pending) = shared.tx.register(workload, Schedule::new(first_paint));
     let sampled = client < QUEUE_SAMPLE_CLIENTS;
 
     loop {
@@ -115,23 +103,23 @@ async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
             Some(conn) => {
                 metrics.connected_total.add(1);
                 metrics.active.add(1);
-                let lifetime = (args.churn_lifetime_ms > 0)
-                    .then(|| Instant::now() + workload.random_ms(1, 2 * args.churn_lifetime_ms));
-                let outcome = run_session(
-                    &conn,
-                    &shared,
-                    &mut workload,
-                    &mut schedule,
-                    lifetime,
-                    sampled,
-                )
-                .await;
+                shared.tx.connected(id, conn.clone());
+                let session = receive(&conn, &shared, &pending, sampled);
+                let expired = if args.churn_lifetime_ms > 0 {
+                    let lifetime = random.random_ms(1, 2 * args.churn_lifetime_ms);
+                    timeout(lifetime, session).await.is_err()
+                } else {
+                    session.await;
+                    false
+                };
+                shared.tx.disconnected(id);
                 metrics.active.sub(1);
-                match outcome {
-                    Outcome::Expired => conn.close(0u32.into(), b""),
-                    Outcome::Lost => metrics.dropped_total.add(1),
+                if expired {
+                    conn.close(0u32.into(), b"");
+                } else {
+                    metrics.dropped_total.add(1);
                 }
-                matches!(outcome, Outcome::Expired)
+                expired
             }
             None => {
                 metrics.failed.add(1);
@@ -142,86 +130,28 @@ async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
             if !args.reconnect {
                 return;
             }
-            sleep(workload.random_ms(1000, 3000)).await;
+            sleep(random.random_ms(1000, 3000)).await;
         }
     }
 }
 
-async fn run_session(
-    conn: &quinn::Connection,
-    shared: &Shared,
-    workload: &mut Workload,
-    schedule: &mut Schedule,
-    lifetime: Option<Instant>,
-    sampled: bool,
-) -> Outcome {
+/// Read datagrams until the connection is lost.
+async fn receive(conn: &Connection, shared: &Shared, pending: &PendingPaint, sampled: bool) {
     let metrics = &shared.metrics;
-    let mut pending: Option<PendingPaint> = None;
-    // One timer, reset in place, serves both painting and churn.
-    let far = Instant::now() + Duration::from_secs(365 * 86400);
-    let wake_at = |paint: Option<Instant>| paint.into_iter().chain(lifetime).min().unwrap_or(far);
-    let timer = sleep_until(wake_at(schedule.next()));
-    tokio::pin!(timer);
     let mut quic_datagrams = 0;
-
-    loop {
-        tokio::select! {
-            datagram = conn.read_datagram() => {
-                let Ok(datagram) = datagram else { return Outcome::Lost };
-                metrics.rx_datagrams.add(1);
-                metrics.rx_bytes.add(datagram.len() as u64);
-                if sampled {
-                    let total = conn.stats().frame_rx.datagram;
-                    metrics.sampled_quic_datagrams.add(total - quic_datagrams);
-                    metrics.sampled_read_datagrams.add(1);
-                    quic_datagrams = total;
-                }
-                if let Some(entries) = wire::delta_entries(&datagram) {
-                    metrics.rx_updates.add((datagram.len() / 5) as u64);
-                    if let Some(paint) = &pending {
-                        let own = (paint.index, paint.color);
-                        if entries.into_iter().any(|entry| entry == own) {
-                            metrics.record_latency(paint.sent.elapsed());
-                            pending = None;
-                        }
-                    }
-                }
-            }
-            _ = &mut timer => {
-                let now = Instant::now();
-                if lifetime.is_some_and(|end| end <= now) {
-                    return Outcome::Expired;
-                }
-                let due = schedule.take_due(now, workload);
-                timer.as_mut().reset(wake_at(schedule.next()));
-                let Some(due) = due else { continue };
-                metrics.scheduled.add(1 + due.missed);
-                metrics.missed.add(due.missed);
-                metrics.record_lateness(due.lateness);
-
-                let pixel = workload.pixel();
-                let paint = wire::encode_paint(pixel);
-                // Quinn makes room by dropping the oldest unsent datagram.
-                let overflow = conn.datagram_send_buffer_space() < paint.len();
-                if conn.send_datagram(paint).is_err() {
-                    return Outcome::Lost;
-                }
-                if overflow {
-                    metrics.enqueue_errors.add(1);
-                } else {
-                    metrics.tx_pixels.add(1);
-                }
-                // Track one paint at a time. At high paint rates most paints
-                // are skipped, which samples latency instead of biasing it.
-                if pending.as_ref().is_some_and(|p| p.sent.elapsed() > PAINT_VISIBLE_TIMEOUT) {
-                    metrics.paints_unseen.add(1);
-                    pending = None;
-                }
-                pending.get_or_insert(PendingPaint {
-                    index: wire::pixel_index(pixel),
-                    color: pixel.2,
-                    sent: now,
-                });
+    while let Ok(datagram) = conn.read_datagram().await {
+        metrics.rx_datagrams.add(1);
+        metrics.rx_bytes.add(datagram.len() as u64);
+        if sampled {
+            let total = conn.stats().frame_rx.datagram;
+            metrics.sampled_quic_datagrams.add(total - quic_datagrams);
+            metrics.sampled_read_datagrams.add(1);
+            quic_datagrams = total;
+        }
+        if let Some(mut entries) = wire::delta_entries(&datagram) {
+            metrics.rx_updates.add((datagram.len() / 5) as u64);
+            if !pending.is_none() && entries.any(|entry| pending.matches(entry)) {
+                metrics.record_latency(pending.take(shared.tx.now_us()));
             }
         }
     }
@@ -258,7 +188,7 @@ fn run_worker(worker: usize, core: Option<CoreId>, shared: Shared) {
             let endpoint = endpoints[i % endpoints.len()].clone();
             tokio::spawn(simulate_user(endpoint, shared.clone(), client));
         }
-        std::future::pending::<()>().await;
+        shared.tx.run().await;
     });
 }
 
@@ -279,13 +209,15 @@ fn main() {
     let mut metrics = Vec::new();
     let mut threads = Vec::new();
     for worker in 0..args.workers {
+        let worker_metrics = Arc::new(LoadMetrics::default());
         let shared = Shared {
             args: args.clone(),
             addr,
             paint_after,
-            metrics: Arc::default(),
+            tx: TxScheduler::new(worker_metrics.clone()),
+            metrics: worker_metrics.clone(),
         };
-        metrics.push(shared.metrics.clone());
+        metrics.push(worker_metrics);
         // Several processes on one machine would all pin to the first cores.
         let pin = args.workers > 1 && args.workers <= cores.len();
         let core = pin.then(|| cores[worker]);

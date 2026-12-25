@@ -60,6 +60,7 @@ const COOLDOWN_SLACK_MS: u64 = 1000;
 pub struct Workload {
     args: WorkloadArgs,
     rng: SmallRng,
+    connection_seed: u64,
 }
 
 impl Workload {
@@ -67,6 +68,17 @@ impl Workload {
         Self {
             args,
             rng: SmallRng::seed_from_u64(client_seed(seed, process, client)),
+            connection_seed: client_seed(!seed, process, client),
+        }
+    }
+
+    /// A second random stream for connection events, so that churn does not
+    /// change what the user paints.
+    pub fn connection_stream(&mut self) -> Self {
+        Self {
+            args: self.args,
+            rng: SmallRng::seed_from_u64(self.connection_seed),
+            connection_seed: self.connection_seed,
         }
     }
 

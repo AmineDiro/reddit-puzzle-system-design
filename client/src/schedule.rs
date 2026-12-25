@@ -34,6 +34,13 @@ impl Schedule {
         self.next
     }
 
+    /// Drop every deadline up to `now` without painting or counting it.
+    pub fn skip_until(&mut self, now: Instant, workload: &mut Workload) {
+        while let Some(next) = self.next.filter(|&next| next <= now) {
+            self.next = Some(next + workload.interval());
+        }
+    }
+
     /// Take the paint that is due at `now`, if any, and move past it.
     pub fn take_due(&mut self, now: Instant, workload: &mut Workload) -> Option<Due> {
         let deadline = self.next.filter(|&next| next <= now)?;
@@ -100,6 +107,15 @@ mod tests {
         // No burst: nothing more is due until the regular grid resumes.
         assert_eq!(schedule.take_due(start + MS * 211, &mut workload), None);
         assert_eq!(schedule.next(), Some(start + MS * 240));
+    }
+
+    #[test]
+    fn offline_time_is_not_owed() {
+        let start = Instant::now();
+        let mut workload = every_40ms();
+        let mut schedule = Schedule::new(Some(start));
+        schedule.skip_until(start + MS * 90, &mut workload);
+        assert_eq!(schedule.next(), Some(start + MS * 120));
     }
 
     #[test]
