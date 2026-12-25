@@ -21,7 +21,7 @@ use quinn_proto::{
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Application events handled before packets get a turn again.
 const BATCH: usize = 128;
@@ -427,6 +427,7 @@ mod tests {
     use quinn_proto::{ServerConfig, Transmit};
     use std::collections::HashMap;
     use std::net::SocketAddr;
+    use std::time::Duration;
 
     const MS: Duration = Duration::from_millis(1);
 

@@ -151,6 +151,8 @@ dependencies = [
  "bytes",
  "clap",
  "core_affinity",
+ "io-uring",
+ "libc",
  "quinn",
  "quinn-proto",
  "rand",

@@ -65,6 +65,31 @@ pub fn client_endpoint(
     Ok((endpoint, effective))
 }
 
+/// A UDP socket that only talks to `server`, for the io_uring backend.
+#[cfg(target_os = "linux")]
+pub fn connected(buffers: &BufferArgs, server: SocketAddr) -> io::Result<(Socket, Effective)> {
+    use std::os::fd::AsRawFd;
+    let socket = bind(buffers)?;
+    socket.connect(&server.into())?;
+    // Never fragment, as Quinn does: QUIC discovers the path MTU itself.
+    let value: libc::c_int = libc::IP_PMTUDISC_PROBE;
+    // SAFETY: a valid socket, and a pointer to an int with its size.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            (&raw const value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let effective = effective(&socket)?;
+    Ok((socket, effective))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 mod engine;
 mod metrics;
 mod pending;
@@ -12,6 +12,8 @@ mod schedule;
 mod socket;
 mod tls;
 mod tx;
+#[cfg(target_os = "linux")]
+mod uring_backend;
 mod wire;
 mod workload;
 
@@ -93,6 +95,8 @@ impl Shared {
 enum Backend {
     /// Quinn on Tokio: the reference implementation.
     Quinn,
+    /// quinn-proto in a plain io_uring loop. Linux only.
+    Uring,
 }
 
 fn main() {
@@ -133,6 +137,10 @@ fn main() {
                 }
                 match shared.args.backend {
                     Backend::Quinn => quinn_backend::run(worker, shared),
+                    #[cfg(target_os = "linux")]
+                    Backend::Uring => uring_backend::run(worker, shared),
+                    #[cfg(not(target_os = "linux"))]
+                    Backend::Uring => panic!("--backend uring needs Linux"),
                 }
             })
             .expect("failed to start a worker");
