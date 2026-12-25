@@ -221,12 +221,15 @@ impl TransportState {
         }
     }
 
-    pub fn cleanup_connections(&mut self) {
+    /// Drop closed connections and return their user ids to the pool, telling
+    /// `forget` about each one first.
+    pub fn cleanup_connections(&mut self, mut forget: impl FnMut(u32)) {
         let mut freed_ids = Vec::new();
         let mut freed_dcids = Vec::new();
 
         self.connections.retain(|_, (id, conn, dcid)| {
             if conn.is_closed() {
+                forget(*id);
                 freed_ids.push(*id);
                 freed_dcids.push(dcid.clone());
                 false

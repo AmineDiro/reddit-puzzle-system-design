@@ -1,6 +1,6 @@
 //! Decides whether a paint request is accepted.
 
-use crate::const_settings::{CANVAS_HEIGHT, CANVAS_WIDTH};
+use crate::const_settings::{CANVAS_HEIGHT, CANVAS_WIDTH, MAX_CONNECTIONS_PER_WORKER};
 use crate::cooldown::CooldownArray;
 use crate::master::PixelWrite;
 use crate::spsc::SpscRingBuffer;
@@ -21,6 +21,8 @@ pub enum Outcome {
 pub struct PaintGate {
     active: CooldownArray,
     wheel: Box<TimingWheel>,
+    /// Wheel bucket of each user's last cooldown.
+    buckets: Vec<u16>,
 }
 
 impl PaintGate {
@@ -28,6 +30,7 @@ impl PaintGate {
         Self {
             active: CooldownArray::new(),
             wheel: Box::new(TimingWheel::with_ticks(cooldown_secs)),
+            buckets: vec![0; MAX_CONNECTIONS_PER_WORKER],
         }
     }
 
@@ -50,7 +53,17 @@ impl PaintGate {
         }
         self.active.set_cooldown(user_id);
         self.wheel.add_cooldown(user_id);
+        self.buckets[user_id as usize] = self.wheel.current_tick as u16;
         Outcome::Accepted
+    }
+
+    /// Forget a disconnected user, so that the next one to get this id starts
+    /// without a cooldown. The wheel entry has to go as well: it would end the
+    /// next user's cooldown early.
+    pub fn forget(&mut self, user_id: u32) {
+        self.active.clear(user_id);
+        let bucket = self.buckets[user_id as usize] as usize;
+        self.wheel.wheel[bucket].clear(user_id);
     }
 
     /// Let `secs` seconds pass.
@@ -82,6 +95,23 @@ mod tests {
         gate.advance(1);
         assert_eq!(gate.paint(3, pixel(0, 0), &queue), Outcome::Accepted);
         assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn reused_id_inherits_no_cooldown() {
+        let queue = SpscRingBuffer::new();
+        let mut gate = PaintGate::new(10);
+        gate.paint(3, pixel(0, 0), &queue);
+        gate.paint(4, pixel(0, 0), &queue);
+        gate.advance(6);
+        gate.forget(3);
+        assert_eq!(gate.paint(3, pixel(0, 0), &queue), Outcome::Accepted);
+        // The old entry would expire now; the new cooldown must not.
+        gate.advance(4);
+        assert_eq!(gate.paint(3, pixel(0, 0), &queue), Outcome::OnCooldown);
+        assert_eq!(gate.paint(4, pixel(0, 0), &queue), Outcome::Accepted);
+        gate.advance(6);
+        assert_eq!(gate.paint(3, pixel(0, 0), &queue), Outcome::Accepted);
     }
 
     #[test]

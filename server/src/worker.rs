@@ -560,7 +560,8 @@ impl WorkerCore {
             }
             self.stats.established.set(established);
 
-            self.transport.cleanup_connections();
+            let gate = &mut self.gate;
+            self.transport.cleanup_connections(|id| gate.forget(id));
             self.stats
                 .connections
                 .set(self.transport.connections.len() as u64);
