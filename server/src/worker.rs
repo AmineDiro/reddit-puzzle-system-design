@@ -300,6 +300,12 @@ impl WorkerCore {
         let Some(latest) = news.last() else {
             return;
         };
+        if !self.transport.awaiting_deltas.is_empty() {
+            let mut sent = self.updates.since(0);
+            sent.retain(|update| update.version <= self.last_version);
+            let count = self.transport.resend_deltas(&sent);
+            self.stats.deltas_resent.add(count);
+        }
         self.last_version = latest.version;
 
         for update in &news {

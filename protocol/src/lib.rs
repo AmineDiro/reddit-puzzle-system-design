@@ -3,7 +3,8 @@
 //! Live updates travel in unreliable QUIC datagrams. Every delta datagram has
 //! the next number of one sequence, so a client notices a lost one. A snapshot
 //! travels on a reliable unidirectional stream and says which numbers it
-//! already contains; a client asks for one with a `RESYNC` datagram.
+//! already contains. A client that misses deltas asks for them with a resync
+//! datagram, and gets them again, or a snapshot if they are too old.
 //!
 //! All integers are little-endian.
 //!
@@ -11,9 +12,11 @@
 //! delta      [0x02]         [sequence: u32] [(index: u24, color: u8)...]
 //! heartbeat  [0x10]         [next sequence: u32]
 //! snapshot   [next sequence: u32] [RLE runs: (length: u8, color: u8)...]
-//! RESYNC     [0xff]
+//! resync     [first missing sequence: u32]
 //! paint      [x: u16] [y: u16] [color: u8]
 //! ```
+//!
+//! The two messages of a client differ in length.
 
 mod tracker;
 
@@ -21,7 +24,6 @@ pub use tracker::Tracker;
 
 pub const HEADER_LEN: usize = 5;
 pub const ENTRY_LEN: usize = 4;
-pub const RESYNC: [u8; 1] = [0xff];
 const DELTA: u8 = 0x02;
 const HEARTBEAT: u8 = 0x10;
 
@@ -76,6 +78,15 @@ pub fn delta_header(sequence: u32) -> [u8; HEADER_LEN] {
 fn header(tag: u8, number: u32) -> [u8; HEADER_LEN] {
     let [a, b, c, d] = number.to_le_bytes();
     [tag, a, b, c, d]
+}
+
+/// Ask for the deltas from number `first` on.
+pub fn encode_resync(first: u32) -> [u8; 4] {
+    first.to_le_bytes()
+}
+
+pub fn decode_resync(datagram: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(datagram.try_into().ok()?))
 }
 
 /// A paint request, from client to server.
@@ -164,7 +175,9 @@ mod tests {
             decode_paint(&encode_paint(999, 500, 255)),
             Some((999, 500, 255))
         );
-        assert_eq!(decode_paint(&RESYNC), None);
+        assert_eq!(decode_paint(&encode_resync(7)), None);
+        assert_eq!(decode_resync(&encode_resync(258)), Some(258));
+        assert_eq!(decode_resync(&encode_paint(1, 2, 3)), None);
         assert_eq!(decode_paint(&[0; 6]), None);
     }
 

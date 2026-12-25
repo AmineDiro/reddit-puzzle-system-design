@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Updates kept for workers that fall behind. One that misses more leaves a
-/// gap in the sequence, which clients notice like any other loss.
+/// Updates kept for clients that lost some, and for workers that fall behind.
+/// Who misses more gets a snapshot.
 const HISTORY: usize = 64;
 
 /// One publication. Never changes.
@@ -21,12 +21,23 @@ pub struct Update {
     pub version: u64,
     /// What changed since the previous one; may be empty.
     pub deltas: Deltas,
+    /// The number of the first delta, here or in a later update.
+    pub first: u32,
     /// Sent when nothing has changed for a while, so that clients notice if
     /// they lost the last delta.
     pub heartbeat: Option<[u8; protocol::HEADER_LEN]>,
     /// The canvas including `deltas`, if someone asked: the number of the next
     /// delta, then RLE runs.
     pub snapshot: Option<Arc<[u8]>>,
+}
+
+/// The deltas in `updates` from number `from` on. `None` if they start later.
+pub fn deltas_from(updates: &[Arc<Update>], from: u32) -> Option<impl Iterator<Item = &[u8]>> {
+    let numbered = |u: &Arc<Update>| u.first <= from;
+    let start = updates.partition_point(numbered).checked_sub(1)?;
+    let skip = (from - updates[start].first) as usize;
+    let datagrams = updates[start..].iter().flat_map(|u| u.deltas.datagrams());
+    Some(datagrams.skip(skip))
 }
 
 #[derive(Default)]
@@ -97,7 +108,8 @@ impl Publisher {
     /// Publish what changed since the last call.
     pub fn publish(&mut self, canvas: &mut Canvas) {
         self.version += 1;
-        let (deltas, next) = Deltas::encode(self.next_sequence, canvas.take_changes());
+        let start = self.next_sequence;
+        let (deltas, next) = Deltas::encode(start, canvas.take_changes());
         self.next_sequence = next;
         self.quiet = if deltas.is_empty() { self.quiet + 1 } else { 0 };
         let [first, every] = self.heartbeats;
@@ -116,6 +128,7 @@ impl Publisher {
         self.log.push(Update {
             version: self.version,
             deltas,
+            first: start,
             heartbeat: heartbeat.then(|| protocol::heartbeat(next)),
             snapshot,
         });
@@ -161,6 +174,33 @@ mod tests {
         );
         assert_eq!(decode(&updates), [(1, vec![(0, 2)]), (2, vec![(0, 3)])]);
         assert!(log.since(4).is_empty());
+    }
+
+    #[test]
+    fn deltas_can_be_read_again_from_any_number() {
+        let (mut canvas, log, mut publisher) = setup();
+        // Numbers 0 to 1, none, 2 to 4, 5. The first update expires below.
+        for pixels in [500, 0, 700, 1] {
+            for i in 0..pixels {
+                canvas.set_pixel(i, 0, canvas.pixels()[i] + 1);
+            }
+            publisher.publish(&mut canvas);
+        }
+        let numbers = |updates: &[Arc<Update>], from| -> Option<Vec<u32>> {
+            let number = |d| match protocol::parse(d) {
+                Some(Message::Delta { sequence, .. }) => sequence,
+                _ => panic!("not a delta"),
+            };
+            Some(deltas_from(updates, from)?.map(number).collect())
+        };
+        let all = log.since(0);
+        for from in 0..=6 {
+            assert_eq!(numbers(&all, from), Some((from..6).collect()));
+        }
+        assert_eq!(numbers(&all, 99), Some(vec![]));
+        assert_eq!(numbers(&all[1..], 1), None);
+        assert_eq!(numbers(&all[1..], 2), Some(vec![2, 3, 4, 5]));
+        assert_eq!(numbers(&[], 0), None);
     }
 
     #[test]

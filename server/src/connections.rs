@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 pub struct Session {
     pub conn: Connection,
     pub snapshot: SnapshotSender,
+    /// The client misses the deltas from this number on.
+    pub missing: Option<u32>,
     /// The handshake is done and the first snapshot was requested.
     pub greeted: bool,
     /// In the ready queue already.
@@ -62,6 +64,7 @@ impl Connections {
         let session = Some(Box::new(Session {
             conn,
             snapshot: SnapshotSender::default(),
+            missing: None,
             greeted: false,
             queued: false,
             ids: ids.clone(),

@@ -96,6 +96,8 @@ counters! {
         tx_pool_exhausted,
         /// Snapshots started, one per client that needed one.
         snapshots_sent,
+        /// Lost deltas sent again.
+        deltas_resent,
     }
 }
 
@@ -155,7 +157,7 @@ mod tests {
     fn counters_line_up_with_their_names() {
         let stats = WorkerStats::default();
         stats.established.set(7);
-        stats.snapshots_sent.set(9);
+        stats.deltas_resent.set(9);
 
         let values = stats.values();
         assert_eq!(values.len(), WorkerStats::NAMES.len());

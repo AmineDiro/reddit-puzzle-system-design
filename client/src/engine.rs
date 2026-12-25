@@ -465,10 +465,11 @@ impl Engine {
 }
 
 impl Sync {
-    /// Ask for a snapshot if one is needed and keep the gauge right.
+    /// Ask for missing deltas if it is time to and keep the gauge right.
     fn update(&mut self, conn: &mut Connection, metrics: &LoadMetrics, now_ms: u64) {
-        if self.tracker.should_request(now_ms) {
-            let _ = conn.datagrams().send(Bytes::from_static(&protocol::RESYNC));
+        if let Some(first) = self.tracker.request(now_ms) {
+            let resync = protocol::encode_resync(first);
+            let _ = conn.datagrams().send(Bytes::copy_from_slice(&resync));
             metrics.resyncs.add(1);
         }
         let synced = self.tracker.is_synced();
@@ -699,8 +700,8 @@ mod tests {
         world.server.broadcast(&protocol::heartbeat(3));
         world.run(MS * 10);
         assert_eq!(m.resyncs.get(), 10);
-        assert_eq!(world.server.paints.len(), 10); // the RESYNC datagrams
-        assert_eq!(world.server.paints[0][..], protocol::RESYNC);
+        assert_eq!(world.server.paints.len(), 10); // the resync datagrams
+        assert_eq!(world.server.paints[0][..], protocol::encode_resync(1));
         world.server.send_snapshots(2);
         world.run(MS * 50);
         assert_eq!((m.synced.get(), m.resyncs.get()), (10, 10));

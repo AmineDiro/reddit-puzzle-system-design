@@ -1,9 +1,10 @@
 //! Client-side recovery: turns numbered deltas that may be lost, repeated or
-//! reordered into an ordered stream, and knows when only a snapshot helps.
+//! reordered into an ordered stream, and knows what to ask for again.
 
 use std::collections::BTreeMap;
 
-/// A gap may just be reordering: wait this long before asking for a snapshot.
+/// A gap may just be reordering: wait this long before asking for
+/// the missing deltas.
 const GAP_PATIENCE_MS: u64 = 250;
 /// Ask again if a request or its answer got lost.
 const RETRY_MS: u64 = 2_000;
@@ -76,21 +77,20 @@ impl<T> Tracker<T> {
         }
     }
 
-    /// Whether to ask for a snapshot now. Counts as having asked.
-    pub fn should_request(&mut self, now_ms: u64) -> bool {
+    /// The first missing delta, if it is time to ask for it. Counts as having
+    /// asked.
+    pub fn request(&mut self, now_ms: u64) -> Option<u32> {
         // The first snapshot comes unasked on a reliable stream.
-        let (Some(_), Some(since)) = (self.next, self.behind_since) else {
-            return false;
-        };
+        let (next, since) = (self.next?, self.behind_since?);
         let patient = now_ms < since + GAP_PATIENCE_MS;
         let asked = self
             .last_request
             .is_some_and(|at| at >= since && now_ms < at + RETRY_MS);
         if patient || asked {
-            return false;
+            return None;
         }
         self.last_request = Some(now_ms);
-        true
+        Some(next)
     }
 
     fn advance(&mut self, now_ms: u64, mut apply: impl FnMut(T)) {
@@ -137,7 +137,7 @@ mod tests {
         assert_eq!(feed(&mut t, 0, 8), []);
         assert_eq!(feed(&mut t, 10, 6), [6, 7, 8]);
         assert!(t.is_synced());
-        assert!(!t.should_request(10_000));
+        assert_eq!(t.request(10_000), None);
     }
 
     #[test]
@@ -153,10 +153,10 @@ mod tests {
     fn a_lasting_gap_asks_once_until_the_retry() {
         let mut t = synced(5);
         feed(&mut t, 1_000, 6);
-        assert!(!t.should_request(1_100));
-        assert!(t.should_request(1_250));
-        assert!(!t.should_request(1_300));
-        assert!(t.should_request(3_250));
+        assert_eq!(t.request(1_100), None);
+        assert_eq!(t.request(1_250), Some(5));
+        assert_eq!(t.request(1_300), None);
+        assert_eq!(t.request(3_250), Some(5));
         // The answer closes the gap and the waiting delta is not lost.
         let mut applied = Vec::new();
         t.snapshot(3_300, 6, |d| applied.push(d));
@@ -171,7 +171,7 @@ mod tests {
         assert!(t.is_synced());
         t.heartbeat(100, 6);
         assert!(!t.is_synced());
-        assert!(t.should_request(400));
+        assert_eq!(t.request(400), Some(5));
     }
 
     #[test]
@@ -198,6 +198,7 @@ mod tests {
         for seed in 0..200 {
             let mut rng = SmallRng::seed_from_u64(seed);
             let (mut truth, mut replica) = ([0u8; PIXELS], [0u8; PIXELS]);
+            let mut history = Vec::new();
             let mut next = 0u32;
             let mut tracker: Tracker<(usize, u8)> = Tracker::new(0);
             // (arrival, message)
@@ -213,6 +214,7 @@ mod tests {
                 if busy && rng.gen_bool(0.3) {
                     let change = (rng.gen_range(0..PIXELS), rng.r#gen());
                     truth[change.0] = change.1;
+                    history.push(change);
                     for _ in 0..rng.gen_range(0..3) {
                         let at = now + rng.gen_range(1..100);
                         network.push((at, Packet::Delta(next, change)));
@@ -238,9 +240,20 @@ mod tests {
                         Packet::Snapshot(..) => {}
                     }
                 }
-                if tracker.should_request(now) && (!busy || rng.gen_bool(0.7)) {
+                if let Some(first) = tracker.request(now)
+                    && (!busy || rng.gen_bool(0.7))
+                {
                     let at = now + rng.gen_range(10..200);
-                    network.push((at, Packet::Snapshot(next, truth)));
+                    if next - first > 20 {
+                        network.push((at, Packet::Snapshot(next, truth)));
+                        continue;
+                    }
+                    for sequence in first..next {
+                        if !busy || rng.gen_bool(0.7) {
+                            let change = history[sequence as usize];
+                            network.push((at, Packet::Delta(sequence, change)));
+                        }
+                    }
                 }
             }
             assert!(tracker.is_synced(), "seed {seed}");

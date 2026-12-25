@@ -3,8 +3,8 @@
 use quiche::Connection;
 use std::sync::Arc;
 
-/// What one connection still needs. A client gets its first snapshot unasked
-/// and later ones when it reports a loss.
+/// What one connection still needs. A client gets its first snapshot unasked,
+/// and another one if it misses deltas that are too old to send again.
 #[derive(Default)]
 pub struct SnapshotSender {
     wanted: bool,
@@ -20,10 +20,14 @@ struct Transfer {
 }
 
 impl SnapshotSender {
+    pub fn is_pending(&self) -> bool {
+        self.wanted || self.current.is_some()
+    }
+
     /// The client needs a snapshot. Returns whether that is news: a request
     /// is pointless while one is waiting or on its way.
     pub fn want(&mut self) -> bool {
-        if self.wanted || self.current.is_some() {
+        if self.is_pending() {
             return false;
         }
         self.wanted = true;

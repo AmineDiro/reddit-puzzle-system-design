@@ -1,11 +1,13 @@
 use crate::connections::{Connections, Session};
 use crate::const_settings::{
-    DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, MAX_SNAPSHOT_BYTES_PER_UPDATE,
-    QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS, QUIC_INITIAL_MAX_DATA,
-    QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
-    QUIC_INITIAL_MAX_STREAM_DATA_UNI, QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
+    DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, MAX_RESEND_BYTES_PER_UPDATE,
+    MAX_SNAPSHOT_BYTES_PER_UPDATE, QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS,
+    QUIC_INITIAL_MAX_DATA, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
+    QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, QUIC_INITIAL_MAX_STREAM_DATA_UNI,
+    QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
 use crate::master::PixelWrite;
+use crate::updates::{Update, deltas_from};
 use quiche::RecvInfo;
 use rand::Rng;
 use std::collections::VecDeque;
@@ -25,7 +27,10 @@ pub struct TransportState {
     /// who are gone.
     pub awaiting_snapshot: VecDeque<u32>,
 
-    /// Datagrams received that are neither a paint nor a snapshot request.
+    /// The same for users who miss some deltas.
+    pub awaiting_deltas: VecDeque<u32>,
+
+    /// Datagrams received that are neither a paint nor a resync.
     pub malformed_datagrams: u64,
 }
 
@@ -70,6 +75,7 @@ impl TransportState {
             config,
             pixels_scratch: Vec::with_capacity(128), // Plenty for any single QUIC packet
             awaiting_snapshot: VecDeque::new(),
+            awaiting_deltas: VecDeque::new(),
             malformed_datagrams: 0,
         }
     }
@@ -109,33 +115,61 @@ impl TransportState {
         }
     }
 
-    /// Collect the paints a client sent. Returns whether it needs a snapshot
-    /// that has not been requested yet.
+    /// Collect the paints a client sent, and note what it misses.
     fn process_datagrams_internal(
         session: &mut Session,
         scratch: &mut Vec<PixelWrite>,
         malformed: &mut u64,
-    ) -> bool {
+    ) {
         scratch.clear();
         let conn = &mut session.conn;
         if !conn.is_established() {
-            return false;
+            return;
         }
-        let mut needs_snapshot = !std::mem::replace(&mut session.greeted, true);
 
         let mut dgram_buf = [0; DGRAM_MAX_SEND_SIZE];
         while let Ok(len) = conn.dgram_recv(&mut dgram_buf) {
             if let Some((x, y, color)) = protocol::decode_paint(&dgram_buf[..len]) {
                 scratch.push(PixelWrite { x, y, color });
-            } else if dgram_buf[..len] == protocol::RESYNC {
-                needs_snapshot = true;
+            } else if let Some(first) = protocol::decode_resync(&dgram_buf[..len]) {
+                session.missing = Some(first);
             } else {
                 *malformed += 1;
                 #[cfg(feature = "debug-logs")]
                 println!("Received a malformed datagram of {} bytes", len);
             }
         }
-        needs_snapshot && session.snapshot.want()
+    }
+
+    /// Send lost deltas again to those who wait for them, as far as the limit
+    /// allows. `updates` are the ones that everybody was sent already. Who
+    /// misses older ones needs a snapshot. Returns how many were sent.
+    pub fn resend_deltas(&mut self, updates: &[Arc<Update>]) -> u64 {
+        let (mut bytes, mut count) = (0, 0);
+        while bytes < MAX_RESEND_BYTES_PER_UPDATE {
+            let Some(user_id) = self.awaiting_deltas.pop_front() else {
+                break;
+            };
+            let Some(session) = self.connections.get_mut(user_id) else {
+                continue;
+            };
+            let Some(first) = session.missing.take() else {
+                continue;
+            };
+            let Some(deltas) = deltas_from(updates, first) else {
+                if session.snapshot.want() {
+                    self.awaiting_snapshot.push_back(user_id);
+                }
+                continue;
+            };
+            for datagram in deltas {
+                let _ = session.conn.dgram_send(datagram);
+                bytes += datagram.len();
+                count += 1;
+            }
+            self.connections.mark_ready(user_id);
+        }
+        count
     }
 
     /// Give `snapshot` to those who wait for one, as many as the limit allows
@@ -173,8 +207,17 @@ impl TransportState {
         };
         let _ = session.conn.recv(buf, recv_info);
 
-        if Self::process_datagrams_internal(session, scratch, &mut self.malformed_datagrams) {
+        let known_missing = session.missing;
+        Self::process_datagrams_internal(session, scratch, &mut self.malformed_datagrams);
+        if session.conn.is_established() && !std::mem::replace(&mut session.greeted, true) {
+            session.snapshot.want();
             self.awaiting_snapshot.push_back(user_id);
+        }
+        // A snapshot on its way brings everything that is missing.
+        if session.snapshot.is_pending() {
+            session.missing = None;
+        } else if known_missing.is_none() && session.missing.is_some() {
+            self.awaiting_deltas.push_back(user_id);
         }
         // Even without paints there may be something to acknowledge.
         self.connections.mark_ready(user_id);
@@ -343,7 +386,7 @@ mod tests {
         let mut replica = vec![0; CANVAS_SIZE];
         let mut tracker: Tracker<Vec<(u32, u8)>> = Tracker::new(0);
         let (mut streams, mut snapshots, mut losses) = (HashMap::new(), 0, 0);
-        let (mut seen, mut buf) = (1, vec![0; 65_536]);
+        let (mut seen, mut resent, mut buf) = (1, 0, vec![0; 65_536]);
 
         // Paint for 100 rounds, then let the client catch up. Tracker time
         // runs faster than real time, which QUIC needs for its own timers.
@@ -358,6 +401,9 @@ mod tests {
             } else if tracker.is_synced() && replica == canvas.pixels() {
                 break;
             }
+            // Now and then the server has forgotten what the client misses.
+            let kept = if round % 200 < 100 { 0 } else { seen };
+            resent += server.resend_deltas(&log.since(kept));
             if !server.awaiting_snapshot.is_empty() {
                 log.request_snapshot();
             }
@@ -428,13 +474,13 @@ mod tests {
                     break;
                 }
             }
-            if tracker.should_request(now_ms) {
-                client.dgram_send(&protocol::RESYNC).unwrap();
+            if let Some(first) = tracker.request(now_ms) {
+                client.dgram_send(&protocol::encode_resync(first)).unwrap();
             }
         }
         assert!(
-            losses > 0 && snapshots > 1,
-            "{losses} losses, {snapshots} snapshots"
+            losses > 0 && resent > 0,
+            "{losses} losses, {resent} resent, {snapshots} snapshots"
         );
         assert_eq!(server.malformed_datagrams, 0);
     }

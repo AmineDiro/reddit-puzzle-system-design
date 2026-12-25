@@ -92,6 +92,9 @@ pub const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 /// makes clients ask for snapshots, which overload it more.
 pub const MAX_SNAPSHOT_BYTES_PER_UPDATE: usize = 2_000_000;
 
+/// The same limit for lost deltas that a worker sends again.
+pub const MAX_RESEND_BYTES_PER_UPDATE: usize = 2_000_000;
+
 // ---------------------------------------------------------------------------
 // Cooldown Bitset  (derived from MAX_CONNECTIONS_PER_WORKER)
 // ---------------------------------------------------------------------------
