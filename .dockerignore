@@ -1,0 +1,6 @@
+# Only the workspace is needed to build.
+*
+!Cargo.toml
+!Cargo.lock
+!server
+!client

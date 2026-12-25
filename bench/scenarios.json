@@ -39,7 +39,7 @@
       "client_args": "--pixels uniform --timing cooldown --cooldown-ms {cooldown_ms} --reconnect"
     },
     "tx": {
-      "comment": "TX-heavy: 40 ms per client, as in docker-compose.mac.yml. The server rejects nearly all of it on cooldown.",
+      "comment": "TX-heavy: 40 ms per client, as in docker/compose.mac.yml. The server rejects nearly all of it on cooldown.",
       "clients": 1000,
       "cooldown_secs": 300,
       "client_args": "--pixels uniform --timing interval --min-pixel-wait 40 --max-pixel-wait 40 --reconnect"

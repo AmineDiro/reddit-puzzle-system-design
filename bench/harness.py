@@ -18,7 +18,7 @@ from pathlib import Path
 import analyze
 
 ROOT = Path(__file__).resolve().parent.parent
-COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker-compose.bench.yml")]
+COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker" / "compose.bench.yml")]
 IMAGE = "canvas-bench-builder"
 ARTIFACTS = "canvas-bench-artifacts"
 CACHE = "canvas-bench-cache"
