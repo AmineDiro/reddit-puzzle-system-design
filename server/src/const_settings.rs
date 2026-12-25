@@ -146,6 +146,10 @@ pub const IO_URING_SQ_DEPTH: u32 = {
     1u32 << (u32::BITS - ((target as u32) - 1).leading_zeros())
 };
 
+/// Longest a worker sleeps without I/O (milliseconds). Bounds how late
+/// broadcasts, cooldown ticks and QUIC timeouts run on a quiet worker.
+pub const WORKER_MAX_WAIT_MS: u32 = 10;
+
 /// Buffer Group ID for io_uring provided buffers.
 pub const IO_URING_BGID: u16 = 0;
 

@@ -4,6 +4,7 @@ use crate::const_settings::{
     DGRAM_MAX_SEND_SIZE, DIFF_BUFFER_INITIAL_CAPACITY, DIFF_ENTRY_SIZE, FULL_BROADCAST_INTERVAL,
     IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE,
     SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY,
+    WORKER_MAX_WAIT_MS,
 };
 use crate::cooldown::CooldownArray;
 use crate::master::PixelWrite;
@@ -132,6 +133,27 @@ fn count_enqueue(stats: &WorkerStats, result: quiche::Result<()>) {
         Err(quiche::Error::Done) => stats.dgram_enqueue_queue_full.inc(),
         Err(quiche::Error::BufferTooShort) => stats.dgram_enqueue_too_large.inc(),
         Err(_) => stats.dgram_enqueue_other_error.inc(),
+    }
+}
+
+/// Submit pending entries and sleep until a completion arrives, but no longer
+/// than `WORKER_MAX_WAIT_MS`. Returns the number of entries submitted.
+#[cfg(target_os = "linux")]
+fn submit_and_wait(ring: &IoUring) -> usize {
+    let timeout = types::Timespec::new().nsec(WORKER_MAX_WAIT_MS * 1_000_000);
+    let args = types::SubmitArgs::new().timespec(&timeout);
+    match ring.submitter().submit_with_args(1, &args) {
+        Ok(submitted) => submitted,
+        // Time is up, a signal, or completions to reap first: carry on.
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ETIME | libc::EINTR | libc::EBUSY)
+            ) =>
+        {
+            0
+        }
+        Err(e) => panic!("io_uring wait failed: {e}"),
     }
 }
 
@@ -282,8 +304,7 @@ impl WorkerCore {
         let now_sec = crate::time::CLOCK.now_sec();
 
         if now_sec > *last_tick_sec {
-            // The loop only wakes on I/O, so several seconds may have elapsed
-            // since the last call: catch up on every missed tick.
+            // A stalled worker may have missed several ticks: catch up on all.
             self.timing_wheel
                 .advance(now_sec - *last_tick_sec, &mut self.cooldown_master);
             *last_tick_sec = now_sec;
@@ -644,7 +665,7 @@ impl WorkerCore {
         let mut pending_cqes: Vec<(u64, i32, u32)> = Vec::with_capacity(u16::MAX as usize);
 
         loop {
-            let submitted = ring.submit_and_wait(1).unwrap();
+            let submitted = submit_and_wait(&ring);
             self.stats.wakeups.inc();
             self.stats.sqes_submitted.add(submitted as u64);
 
@@ -680,5 +701,23 @@ impl WorkerCore {
 
             self.maintain_connections(&mut last_timeout_ms);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn waiting_without_io_is_bounded() {
+        let ring = IoUring::new(8).unwrap();
+        let start = Instant::now();
+        for _ in 0..5 {
+            assert_eq!(submit_and_wait(&ring), 0);
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(5 * WORKER_MAX_WAIT_MS as u64));
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 }
