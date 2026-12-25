@@ -6,16 +6,10 @@ use crate::const_settings::{
     QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, QUIC_INITIAL_MAX_STREAM_DATA_UNI,
     QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
+use crate::master::PixelWrite;
 use quiche::{Connection, RecvInfo};
 use rand::Rng;
 use std::net::SocketAddr;
-
-#[repr(C, packed)]
-pub struct PixelDatagram {
-    pub x: u16,
-    pub y: u16,
-    pub color: u8,
-}
 
 pub struct TransportState {
     pub connections: Connections,
@@ -24,7 +18,7 @@ pub struct TransportState {
     pub config: quiche::Config,
 
     /// Scratch space for parsing pixel datagrams to avoid per-packet allocations.
-    pub pixels_scratch: Vec<PixelDatagram>,
+    pub pixels_scratch: Vec<PixelWrite>,
 
     /// Datagrams received that are not a paint request.
     pub malformed_datagrams: u64,
@@ -106,7 +100,7 @@ impl TransportState {
 
     fn process_datagrams_internal(
         conn: &mut Connection,
-        scratch: &mut Vec<PixelDatagram>,
+        scratch: &mut Vec<PixelWrite>,
         malformed: &mut u64,
     ) {
         scratch.clear();
@@ -116,20 +110,12 @@ impl TransportState {
 
         let mut dgram_buf = [0; DGRAM_MAX_SEND_SIZE];
         while let Ok(len) = conn.dgram_recv(&mut dgram_buf) {
-            if len == std::mem::size_of::<PixelDatagram>() {
-                scratch.push(PixelDatagram {
-                    x: u16::from_ne_bytes([dgram_buf[0], dgram_buf[1]]),
-                    y: u16::from_ne_bytes([dgram_buf[2], dgram_buf[3]]),
-                    color: dgram_buf[4],
-                });
+            if let Some((x, y, color)) = protocol::decode_paint(&dgram_buf[..len]) {
+                scratch.push(PixelWrite { x, y, color });
             } else {
                 *malformed += 1;
                 #[cfg(feature = "debug-logs")]
-                println!(
-                    "Received datagram of incorrect size: {} (expected {})",
-                    len,
-                    std::mem::size_of::<PixelDatagram>()
-                );
+                println!("Received a malformed datagram of {} bytes", len);
             }
         }
     }
@@ -139,7 +125,7 @@ impl TransportState {
         buf: &mut [u8],
         peer: SocketAddr,
         local: SocketAddr,
-    ) -> Option<(u32, &[PixelDatagram])> {
+    ) -> Option<(u32, &[PixelWrite])> {
         let hdr = quiche::Header::from_slice(buf, quiche::MAX_CONN_ID_LEN).ok()?;
 
         let user_id = self.find_or_accept(&hdr.dcid, hdr.ty, local, peer)?;

@@ -50,11 +50,7 @@ pub const MAX_CONNECTIONS_PER_WORKER: usize = 65_536;
 // ---------------------------------------------------------------------------
 
 /// Size of individual pixel wire format: x(u16) + y(u16) + color(u8) = 5 bytes.
-/// Matches size_of::<PixelDatagram>() which is #[repr(C, packed)].
 pub const PIXEL_DATAGRAM_SIZE: usize = 5;
-
-/// Size of a single diff entry in the broadcast diff buffer: index(u32) + color(u8).
-pub const DIFF_ENTRY_SIZE: usize = 5;
 
 /// Estimated QUIC overhead per packet (short header + DATAGRAM frame + AEAD tag).
 ///   1 (form byte) + 8 (conn ID) + 4 (pkt num) + 3 (frame hdr) + 16 (AEAD) ≈ 32
@@ -79,8 +75,6 @@ const EST_INCOMING_BUF_USAGE: usize =
 ///   quiche sends UDP payloads of at most 1200 bytes, the size every QUIC path
 ///   supports, and rejects datagrams that do not fit in one. Headers and the
 ///   AEAD tag take up to 45 bytes with the longest connection id.
-///   A multiple of both entry sizes, so that no entry is split: 5 bytes in a
-///   diff and 2 bytes in an RLE run.
 pub const BROADCAST_CHUNK_SIZE: usize = 1150;
 
 /// How often the master publishes a new canvas snapshot (milliseconds).
@@ -243,13 +237,6 @@ pub const QUIC_DGRAM_QUEUE_LEN: usize = 1000;
 /// Minimum interval (ms) between connection timeout sweeps to avoid
 /// excessive CPU overhead on large connection counts.
 pub const CONN_TIMEOUT_THROTTLE_MS: u128 = 20;
-
-// ---------------------------------------------------------------------------
-// Diff Buffer
-// ---------------------------------------------------------------------------
-
-/// Initial capacity for the per-worker diff buffer used in delta broadcasts.
-pub const DIFF_BUFFER_INITIAL_CAPACITY: usize = 1024;
 
 // =============================================================================
 // MEMORY BUDGET PER WORKER  (compile-time computed, for documentation)

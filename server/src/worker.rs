@@ -1,10 +1,11 @@
 use crate::canvas::{Pixels, Snapshot, SnapshotStore, blank};
 use crate::const_settings::{
-    BROADCAST_CHUNK_SIZE, CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE,
-    DIFF_BUFFER_INITIAL_CAPACITY, DIFF_ENTRY_SIZE, FULL_BROADCAST_INTERVAL, IO_URING_BGID,
-    IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE,
-    SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY, WORKER_MAX_WAIT_MS,
+    BROADCAST_CHUNK_SIZE, CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE, FULL_BROADCAST_INTERVAL,
+    IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE,
+    SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY,
+    WORKER_MAX_WAIT_MS,
 };
+use crate::delta::Deltas;
 use crate::master::PixelWrite;
 use crate::paint::{Outcome, PaintGate};
 use crate::spsc::SpscRingBuffer;
@@ -14,6 +15,7 @@ use crate::transport::TransportState;
 use buffer_ring::BufferRing;
 #[cfg(target_os = "linux")]
 use io_uring::{IoUring, opcode, types};
+use protocol::Encoding;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
@@ -38,7 +40,11 @@ pub struct WorkerCore {
     msghdr: Box<libc::msghdr>,
     last_sent_canvas: Pixels,
     broadcast_ticks: u32,
-    diff_buffer: Vec<u8>,
+    encoding: Encoding,
+    deltas: Deltas,
+    next_sequence: u32,
+    /// One chunk of a full canvas with its marker.
+    runs: Vec<u8>,
     last_broadcast_ms: Option<u64>,
     stats: Arc<WorkerStats>,
 }
@@ -174,6 +180,7 @@ impl WorkerCore {
         snapshots: Arc<SnapshotStore>,
         port: u16,
         cooldown_secs: usize,
+        encoding: Encoding,
         stats: Arc<WorkerStats>,
     ) -> Self {
         let mut tx_items = Vec::with_capacity(TX_CAPACITY);
@@ -190,7 +197,7 @@ impl WorkerCore {
 
         Self {
             master_queue,
-            gate: PaintGate::new(cooldown_secs),
+            gate: PaintGate::new(cooldown_secs, encoding),
             port,
             transport: TransportState::new(),
             framing: Framing::new(port),
@@ -206,7 +213,10 @@ impl WorkerCore {
             }),
             last_sent_canvas: blank(),
             broadcast_ticks: 0,
-            diff_buffer: Vec::with_capacity(DIFF_BUFFER_INITIAL_CAPACITY),
+            encoding,
+            deltas: Deltas::default(),
+            next_sequence: 0,
+            runs: Vec::with_capacity(BROADCAST_CHUNK_SIZE),
             last_broadcast_ms: None,
             stats,
         }
@@ -330,52 +340,56 @@ impl WorkerCore {
             len
         );
 
-        for (_, session) in self.transport.connections.iter_mut() {
-            for chunk in snapshot.compressed().chunks(BROADCAST_CHUNK_SIZE) {
-                count_enqueue(&self.stats, session.conn.dgram_send(chunk));
+        // Runs take two bytes, so leave an even number after the marker.
+        for chunk in snapshot.compressed().chunks(BROADCAST_CHUNK_SIZE - 2) {
+            self.runs.clear();
+            self.runs.push(protocol::RUNS);
+            self.runs.extend_from_slice(chunk);
+            for (_, session) in self.transport.connections.iter_mut() {
+                count_enqueue(&self.stats, session.conn.dgram_send(&self.runs));
             }
         }
     }
 
     #[cfg(target_os = "linux")]
     fn broadcast_canvas_diff(&mut self, snapshot: &Snapshot) {
-        self.diff_buffer.clear();
-
-        for (i, (&new_pixel, old_pixel)) in snapshot
-            .pixels
-            .iter()
-            .zip(self.last_sent_canvas.iter_mut())
-            .enumerate()
-        {
-            if *old_pixel != new_pixel {
-                // Changed cell: [u32 index, u8 color]
-                self.diff_buffer
-                    .extend_from_slice(&(i as u32).to_le_bytes());
-                self.diff_buffer.push(new_pixel);
-                *old_pixel = new_pixel;
-            }
-        }
-
-        if self.diff_buffer.is_empty() {
+        let old = self.last_sent_canvas.iter_mut();
+        let changes =
+            snapshot
+                .pixels
+                .iter()
+                .zip(old)
+                .enumerate()
+                .filter_map(|(index, (&new, old))| {
+                    (*old != new).then(|| {
+                        *old = new;
+                        (index as u32, new)
+                    })
+                });
+        self.next_sequence = self
+            .deltas
+            .encode(self.encoding, self.next_sequence, changes);
+        if self.deltas.is_empty() {
             return;
         }
 
-        let bytes = self.diff_buffer.len();
         self.stats.delta_broadcasts.inc();
-        self.stats.delta_broadcast_bytes.add(bytes as u64);
+        self.stats
+            .delta_broadcast_bytes
+            .add(self.deltas.len() as u64);
         self.stats
             .delta_broadcast_updates
-            .add((bytes / DIFF_ENTRY_SIZE) as u64);
+            .add(self.deltas.updates() as u64);
 
         #[cfg(feature = "debug-logs")]
         println!(
             "Worker: broadcasting {} bytes of DIFF data to client",
-            self.diff_buffer.len()
+            self.deltas.len()
         );
 
         for (_, session) in self.transport.connections.iter_mut() {
-            for chunk in self.diff_buffer.chunks(BROADCAST_CHUNK_SIZE) {
-                count_enqueue(&self.stats, session.conn.dgram_send(chunk));
+            for datagram in self.deltas.datagrams() {
+                count_enqueue(&self.stats, session.conn.dgram_send(datagram));
             }
         }
     }
@@ -394,13 +408,8 @@ impl WorkerCore {
             self.transport
                 .handle_incoming(frame.payload, frame.peer_addr, frame.local_addr)
         {
-            for p in pixels {
+            for &pixel in pixels {
                 self.stats.pixels_received.inc();
-                let pixel = PixelWrite {
-                    x: p.x,
-                    y: p.y,
-                    color: p.color,
-                };
                 match self.gate.paint(user_id, pixel, &self.master_queue) {
                     Outcome::Accepted => self.stats.pixels_accepted.inc(),
                     Outcome::OnCooldown => self.stats.pixels_rejected_cooldown.inc(),

@@ -1,19 +1,23 @@
 //! Command-line options. Everything else is a constant in `const_settings`.
 
 use crate::const_settings::TIMING_WHEEL_TICKS;
+use protocol::Encoding;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
 Usage: server [options]
   -w, --workers N          network worker threads (default: cores - 1)
       --stats-dir DIR      export counters as CSV into DIR
-      --cooldown-secs N    paint cooldown, 1-300 (default: 300)";
+      --cooldown-secs N    paint cooldown, 1-300 (default: 300)
+      --encoding NAME      wide (5 bytes per pixel), compact (4) or
+                           palette16 (3, colors 0-15 only) (default: compact)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub workers: Option<usize>,
     pub stats_dir: Option<PathBuf>,
     pub cooldown_secs: usize,
+    pub encoding: Encoding,
 }
 
 impl Default for Config {
@@ -22,6 +26,7 @@ impl Default for Config {
             workers: None,
             stats_dir: None,
             cooldown_secs: TIMING_WHEEL_TICKS,
+            encoding: Encoding::Compact,
         }
     }
 }
@@ -37,6 +42,14 @@ impl Config {
                 "--stats-dir" => config.stats_dir = Some(value()?.into()),
                 "--cooldown-secs" => {
                     config.cooldown_secs = number(&flag, &value()?, 1, TIMING_WHEEL_TICKS)?
+                }
+                "--encoding" => {
+                    config.encoding = match value()?.as_str() {
+                        "wide" => Encoding::Wide,
+                        "compact" => Encoding::Compact,
+                        "palette16" => Encoding::Palette16,
+                        other => return Err(format!("unknown encoding {other}")),
+                    }
                 }
                 _ => return Err(format!("unknown option {flag}")),
             }
@@ -63,15 +76,23 @@ mod tests {
     #[test]
     fn parses_options() {
         assert_eq!(parse(""), Ok(Config::default()));
-        let config = parse("-w 5 --cooldown-secs 10 --stats-dir /tmp/x").unwrap();
+        let config =
+            parse("-w 5 --cooldown-secs 10 --stats-dir /tmp/x --encoding palette16").unwrap();
         assert_eq!(config.workers, Some(5));
         assert_eq!(config.cooldown_secs, 10);
+        assert_eq!(config.encoding, Encoding::Palette16);
         assert_eq!(config.stats_dir, Some("/tmp/x".into()));
     }
 
     #[test]
     fn rejects_bad_options() {
-        for args in ["--workers", "-w 0", "--cooldown-secs 301", "--nope"] {
+        for args in [
+            "--workers",
+            "-w 0",
+            "--cooldown-secs 301",
+            "--encoding 5",
+            "--nope",
+        ] {
             assert!(parse(args).is_err(), "{args}");
         }
     }

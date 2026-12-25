@@ -94,7 +94,14 @@ fn main() {
         let stats = Arc::new(WorkerStats::default());
         worker_stats.push((stats.clone(), queue.clone()));
         workers.push((
-            WorkerCore::new(queue, snapshots.clone(), port, config.cooldown_secs, stats),
+            WorkerCore::new(
+                queue,
+                snapshots.clone(),
+                port,
+                config.cooldown_secs,
+                config.encoding,
+                stats,
+            ),
             core_id,
         ));
     }

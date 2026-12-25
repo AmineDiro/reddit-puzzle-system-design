@@ -4,6 +4,7 @@ pub mod config;
 pub mod connections;
 pub mod const_settings;
 pub mod cooldown;
+pub mod delta;
 pub mod master;
 pub mod paint;
 pub mod spsc;

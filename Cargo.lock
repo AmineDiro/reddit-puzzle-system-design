@@ -776,6 +776,7 @@ dependencies = [
  "core_affinity",
  "io-uring",
  "libc",
+ "protocol",
  "quiche",
  "rand",
  "rcgen",
