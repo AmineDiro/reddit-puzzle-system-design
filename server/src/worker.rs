@@ -342,9 +342,9 @@ impl WorkerCore {
             len
         );
 
-        for (_, conn, _) in self.transport.connections.values_mut() {
+        for (_, session) in self.transport.connections.iter_mut() {
             for chunk in snapshot.compressed().chunks(BROADCAST_CHUNK_SIZE) {
-                count_enqueue(&self.stats, conn.dgram_send(chunk));
+                count_enqueue(&self.stats, session.conn.dgram_send(chunk));
             }
         }
     }
@@ -385,9 +385,9 @@ impl WorkerCore {
             self.diff_buffer.len()
         );
 
-        for (_, conn, _) in self.transport.connections.values_mut() {
+        for (_, session) in self.transport.connections.iter_mut() {
             for chunk in self.diff_buffer.chunks(BROADCAST_CHUNK_SIZE) {
-                count_enqueue(&self.stats, conn.dgram_send(chunk));
+                count_enqueue(&self.stats, session.conn.dgram_send(chunk));
             }
         }
     }
@@ -466,14 +466,14 @@ impl WorkerCore {
     #[cfg(target_os = "linux")]
     fn flush_outgoing(&mut self, ring: &mut IoUring, fd_types: types::Fd) -> usize {
         let mut sqes_added = 0;
-        for (_, conn, _) in self.transport.connections.values_mut() {
+        for (_, session) in self.transport.connections.iter_mut() {
             self.stats.flush_visits.inc();
             if self.tx_free_indices.is_empty() {
                 self.stats.tx_pool_exhausted.inc();
             }
             while let Some(idx) = self.tx_free_indices.pop() {
                 let item = &mut self.tx_items[idx];
-                match conn.send(&mut item.buf) {
+                match session.conn.send(&mut item.buf) {
                     Ok((len, send_info)) => {
                         self.stats.send_packets.inc();
                         let dest_addr = match send_info.to {
@@ -523,15 +523,17 @@ impl WorkerCore {
         // Throttle to every CONN_TIMEOUT_THROTTLE_MS to save massive CPU overhead on 40k+ connections
         if now_ms - *last_timeout_ms >= CONN_TIMEOUT_THROTTLE_MS {
             let mut established = 0;
-            for (_, conn, _) in self.transport.connections.values_mut() {
+            for (_, session) in self.transport.connections.iter_mut() {
                 self.stats.timeout_visits.inc();
-                conn.on_timeout();
-                established += conn.is_established() as u64;
+                session.conn.on_timeout();
+                established += session.conn.is_established() as u64;
             }
             self.stats.established.set(established);
 
             let gate = &mut self.gate;
-            self.transport.cleanup_connections(|id| gate.forget(id));
+            self.transport
+                .connections
+                .remove_closed(|id| gate.forget(id));
             self.stats
                 .connections
                 .set(self.transport.connections.len() as u64);

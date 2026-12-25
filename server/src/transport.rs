@@ -1,4 +1,5 @@
 use crate::cid::Cid;
+use crate::connections::Connections;
 use crate::const_settings::{
     DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS,
     QUIC_INITIAL_MAX_DATA, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
@@ -7,7 +8,6 @@ use crate::const_settings::{
 };
 use quiche::{Connection, RecvInfo};
 use rand::Rng;
-use rustc_hash::FxHashMap;
 use std::net::SocketAddr;
 
 #[repr(C, packed)]
@@ -18,11 +18,7 @@ pub struct PixelDatagram {
 }
 
 pub struct TransportState {
-    // Map of QUIC Source Connection ID -> Active Connection (Thread local)
-    pub connections: FxHashMap<Cid, (u32, Connection, Cid)>,
-    /// The id a client chose for its first packets -> the id we gave it.
-    pub cid_map: FxHashMap<Cid, Cid>,
-    pub free_user_ids: Vec<u32>,
+    pub connections: Connections,
 
     // Quiche backend config
     pub config: quiche::Config,
@@ -70,89 +66,41 @@ impl TransportState {
         config.load_cert_chain_from_pem_file(cert).unwrap();
         config.load_priv_key_from_pem_file(key).unwrap();
 
-        let free_user_ids: Vec<u32> = (0..MAX_CONNECTIONS_PER_WORKER as u32).collect();
-
         Self {
-            connections: FxHashMap::with_capacity_and_hasher(
-                MAX_CONNECTIONS_PER_WORKER,
-                Default::default(),
-            ),
-            cid_map: FxHashMap::with_capacity_and_hasher(
-                MAX_CONNECTIONS_PER_WORKER,
-                Default::default(),
-            ),
-            free_user_ids,
+            connections: Connections::new(MAX_CONNECTIONS_PER_WORKER),
             config,
             pixels_scratch: Vec::with_capacity(128), // Plenty for any single QUIC packet
             malformed_datagrams: 0,
         }
     }
 
-    pub fn accept_connection(
-        &mut self,
-        scid: Cid,
-        dcid: Cid,
-        odcid: Option<&[u8]>,
-        local: SocketAddr,
-        peer: SocketAddr,
-    ) -> Result<(), quiche::Error> {
-        if self.free_user_ids.is_empty() {
-            {
-                #[cfg(feature = "debug-logs")]
-                println!("Worker at capacity, rejecting connection from {:?}", peer);
-            }
-            return Err(quiche::Error::Done);
+    /// Accept a connection whose first packet is addressed to `dcid`. Returns
+    /// its user id.
+    fn accept_connection(&mut self, dcid: Cid, local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+        if self.connections.is_full() {
+            #[cfg(feature = "debug-logs")]
+            println!("Worker at capacity, rejecting connection from {:?}", peer);
+            return None;
         }
-
-        let scid_val = quiche::ConnectionId::from_ref(scid.as_slice());
-        let odcid_val = odcid.map(quiche::ConnectionId::from_ref);
-        let conn = quiche::accept(&scid_val, odcid_val.as_ref(), local, peer, &mut self.config)?;
-
-        let user_id = self.free_user_ids.pop().unwrap();
-
-        #[cfg(feature = "debug-logs")]
-        println!(
-            "Accepted new QUIC connection ID: {:?} (user_id: {})",
-            scid_val, user_id
-        );
-
-        self.connections.insert(scid, (user_id, conn, dcid));
-        Ok(())
+        let mut scid = [0; quiche::MAX_CONN_ID_LEN];
+        rand::thread_rng().fill(&mut scid);
+        let id = quiche::ConnectionId::from_ref(&scid);
+        let conn = quiche::accept(&id, None, local, peer, &mut self.config).ok()?;
+        self.connections.insert(conn, [Cid::new(&scid)?, dcid])
     }
 
-    fn resolve_connection_id(
+    /// The user a packet belongs to; an initial packet may bring a new one.
+    fn find_or_accept(
         &mut self,
         dcid: &[u8],
         ty: quiche::Type,
         local: SocketAddr,
         peer: SocketAddr,
-    ) -> Option<Cid> {
+    ) -> Option<u32> {
         let dcid = Cid::new(dcid)?;
-        let process_id = *self.cid_map.get(&dcid).unwrap_or(&dcid);
-
-        if self.connections.contains_key(&process_id) {
-            return Some(process_id);
-        }
-
-        if ty != quiche::Type::Initial {
-            return None;
-        }
-
-        // else new connection has arrived, accept it
-        let mut scid = [0; quiche::MAX_CONN_ID_LEN];
-        rand::thread_rng().fill(&mut scid);
-        let scid = Cid::new(&scid)?;
-
-        match self.accept_connection(scid, dcid, None, local, peer) {
-            Ok(_) => {
-                self.cid_map.insert(dcid, scid);
-                Some(scid)
-            }
-            Err(_e) => {
-                #[cfg(feature = "debug-logs")]
-                println!("Failed to accept connection: {:?}", _e);
-                None
-            }
+        match self.connections.find(&dcid) {
+            None if ty == quiche::Type::Initial => self.accept_connection(dcid, local, peer),
+            known => known,
         }
     }
 
@@ -194,11 +142,8 @@ impl TransportState {
     ) -> Option<(u32, &[PixelDatagram])> {
         let hdr = quiche::Header::from_slice(buf, quiche::MAX_CONN_ID_LEN).ok()?;
 
-        let process_id = self.resolve_connection_id(&hdr.dcid[..], hdr.ty, local, peer)?;
-
-        let tuple = self.connections.get_mut(&process_id)?;
-        let user_id = tuple.0;
-        let conn = &mut tuple.1;
+        let user_id = self.find_or_accept(&hdr.dcid, hdr.ty, local, peer)?;
+        let conn = &mut self.connections.get_mut(user_id)?.conn;
         let scratch = &mut self.pixels_scratch;
 
         let recv_info = RecvInfo {
@@ -216,30 +161,6 @@ impl TransportState {
             println!("Received {} pixels from {:?}", scratch.len(), peer);
             Some((user_id, scratch))
         }
-    }
-
-    /// Drop closed connections and return their user ids to the pool, telling
-    /// `forget` about each one first.
-    pub fn cleanup_connections(&mut self, mut forget: impl FnMut(u32)) {
-        let mut freed_ids = Vec::new();
-        let mut freed_dcids = Vec::new();
-
-        self.connections.retain(|_, (id, conn, dcid)| {
-            if conn.is_closed() {
-                forget(*id);
-                freed_ids.push(*id);
-                freed_dcids.push(*dcid);
-                false
-            } else {
-                true
-            }
-        });
-
-        for dcid in freed_dcids {
-            self.cid_map.remove(&dcid);
-        }
-
-        self.free_user_ids.extend(freed_ids);
     }
 }
 
@@ -295,8 +216,8 @@ mod tests {
         while let Ok((len, _)) = conn.send(&mut buf) {
             server.handle_incoming(&mut buf[..len], client, server_addr);
         }
-        for (_, peer, _) in server.connections.values_mut() {
-            while let Ok((len, info)) = peer.send(&mut buf) {
+        for (_, session) in server.connections.iter_mut() {
+            while let Ok((len, info)) = session.conn.send(&mut buf) {
                 if info.to == client {
                     let info = RecvInfo {
                         from: server_addr,
@@ -313,8 +234,8 @@ mod tests {
         let mut server = server();
         let mut client = connect(&mut server, 1000, quiche::MAX_CONN_ID_LEN);
         let chunk = [9; BROADCAST_CHUNK_SIZE];
-        for (_, conn, _) in server.connections.values_mut() {
-            assert_eq!(conn.dgram_send(&chunk), Ok(()));
+        for (_, session) in server.connections.iter_mut() {
+            assert_eq!(session.conn.dgram_send(&chunk), Ok(()));
         }
         exchange(&mut server, &mut client, addr(1, 1000), addr(2, 4433));
         let mut buf = [0; 1500];
@@ -325,19 +246,19 @@ mod tests {
     fn closed_connections_free_their_id() {
         let mut server = server();
         let mut client = connect(&mut server, 1000, 8);
-        let free = server.free_user_ids.len();
+        assert_eq!(server.connections.len(), 1);
         client.close(true, 0, b"").unwrap();
         exchange(&mut server, &mut client, addr(1, 1000), addr(2, 4433));
         // The server drains before it forgets the connection.
-        for (_, conn, _) in server.connections.values_mut() {
+        for (_, session) in server.connections.iter_mut() {
+            let conn = &mut session.conn;
             assert!(conn.is_draining());
             std::thread::sleep(conn.timeout().unwrap());
             conn.on_timeout();
         }
         let mut forgotten = Vec::new();
-        server.cleanup_connections(|id| forgotten.push(id));
-        assert_eq!(forgotten.len(), 1);
-        assert_eq!(server.free_user_ids.len(), free + 1);
-        assert!(server.connections.is_empty() && server.cid_map.is_empty());
+        server.connections.remove_closed(|id| forgotten.push(id));
+        assert_eq!(forgotten, [0]);
+        assert!(server.connections.is_empty());
     }
 }
