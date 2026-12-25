@@ -87,6 +87,11 @@ pub const BROADCAST_INTERVAL_MS: u64 = 100;
 pub const FIRST_HEARTBEAT_MS: u64 = 1_000;
 pub const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 
+/// Snapshot bytes a worker starts to send per update. Everybody else waits for
+/// the next update. Without a limit, an overloaded server loses packets, which
+/// makes clients ask for snapshots, which overload it more.
+pub const MAX_SNAPSHOT_BYTES_PER_UPDATE: usize = 2_000_000;
+
 // ---------------------------------------------------------------------------
 // Cooldown Bitset  (derived from MAX_CONNECTIONS_PER_WORKER)
 // ---------------------------------------------------------------------------

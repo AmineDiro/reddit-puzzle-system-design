@@ -1,13 +1,14 @@
 use crate::connections::{Connections, Session};
 use crate::const_settings::{
-    DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS,
-    QUIC_INITIAL_MAX_DATA, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
-    QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, QUIC_INITIAL_MAX_STREAM_DATA_UNI,
-    QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
+    DGRAM_MAX_SEND_SIZE, MAX_CONNECTIONS_PER_WORKER, MAX_SNAPSHOT_BYTES_PER_UPDATE,
+    QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS, QUIC_INITIAL_MAX_DATA,
+    QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
+    QUIC_INITIAL_MAX_STREAM_DATA_UNI, QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
 use crate::master::PixelWrite;
 use quiche::RecvInfo;
 use rand::Rng;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -20,8 +21,9 @@ pub struct TransportState {
     /// Scratch space for parsing pixel datagrams to avoid per-packet allocations.
     pub pixels_scratch: Vec<PixelWrite>,
 
-    /// Users waiting for a snapshot. May hold users who are gone.
-    pub awaiting_snapshot: Vec<u32>,
+    /// Users waiting for a snapshot, first come first served. May hold users
+    /// who are gone.
+    pub awaiting_snapshot: VecDeque<u32>,
 
     /// Datagrams received that are neither a paint nor a snapshot request.
     pub malformed_datagrams: u64,
@@ -67,7 +69,7 @@ impl TransportState {
             connections: Connections::new(MAX_CONNECTIONS_PER_WORKER),
             config,
             pixels_scratch: Vec::with_capacity(128), // Plenty for any single QUIC packet
-            awaiting_snapshot: Vec::new(),
+            awaiting_snapshot: VecDeque::new(),
             malformed_datagrams: 0,
         }
     }
@@ -136,10 +138,15 @@ impl TransportState {
         needs_snapshot && session.snapshot.want()
     }
 
-    /// Give `snapshot` to everyone who waits for one. Returns to how many.
+    /// Give `snapshot` to those who wait for one, as many as the limit allows
+    /// but at least one. Returns to how many.
     pub fn offer_snapshot(&mut self, snapshot: &Arc<[u8]>) -> u64 {
+        let most = (MAX_SNAPSHOT_BYTES_PER_UPDATE / snapshot.len()).max(1) as u64;
         let mut count = 0;
-        for user_id in self.awaiting_snapshot.drain(..) {
+        while count < most {
+            let Some(user_id) = self.awaiting_snapshot.pop_front() else {
+                break;
+            };
             if let Some(session) = self.connections.get_mut(user_id) {
                 count += session.snapshot.offer(snapshot) as u64;
                 self.connections.mark_ready(user_id);
@@ -167,7 +174,7 @@ impl TransportState {
         let _ = session.conn.recv(buf, recv_info);
 
         if Self::process_datagrams_internal(session, scratch, &mut self.malformed_datagrams) {
-            self.awaiting_snapshot.push(user_id);
+            self.awaiting_snapshot.push_back(user_id);
         }
         // Even without paints there may be something to acknowledge.
         self.connections.mark_ready(user_id);
@@ -275,6 +282,19 @@ mod tests {
         );
         let mut buf = [0; 1500];
         assert_eq!(client.dgram_recv(&mut buf), Ok(BROADCAST_CHUNK_SIZE));
+    }
+
+    #[test]
+    fn snapshots_per_update_are_limited() {
+        let mut server = server();
+        let _clients = [1000, 1001, 1002].map(|port| connect(&mut server, port, 8));
+        assert_eq!(server.awaiting_snapshot, [0, 1, 2]);
+        let half: Arc<[u8]> = vec![0; MAX_SNAPSHOT_BYTES_PER_UPDATE / 2].into();
+        assert_eq!(server.offer_snapshot(&half), 2);
+        assert_eq!(server.awaiting_snapshot, [2]);
+        let huge: Arc<[u8]> = vec![0; MAX_SNAPSHOT_BYTES_PER_UPDATE * 2].into();
+        assert_eq!(server.offer_snapshot(&huge), 1);
+        assert_eq!(server.offer_snapshot(&huge), 0);
     }
 
     #[test]

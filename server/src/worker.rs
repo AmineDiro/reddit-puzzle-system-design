@@ -300,8 +300,6 @@ impl WorkerCore {
         let Some(latest) = news.last() else {
             return;
         };
-        // After a long stall, the update with our snapshot may be gone.
-        let missed_some = news[0].version > self.last_version + 1;
         self.last_version = latest.version;
 
         for update in &news {
@@ -324,7 +322,8 @@ impl WorkerCore {
                 self.stats.snapshots_sent.add(count);
             }
         }
-        if missed_some && !self.transport.awaiting_snapshot.is_empty() {
+        // Not everybody's turn yet, or the update with the snapshot is gone.
+        if !self.transport.awaiting_snapshot.is_empty() {
             self.updates.request_snapshot();
         }
     }
