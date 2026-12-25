@@ -1,4 +1,4 @@
-use server::canvas::Canvas;
+use server::canvas::{Canvas, SnapshotStore};
 use server::config::{Config, USAGE};
 use server::const_settings::{SERVER_PORT, print_mem_footprint};
 use server::master::{MasterCore, PixelWrite};
@@ -85,6 +85,7 @@ fn main() {
     let mut worker_stats = Vec::with_capacity(worker_cores.len());
 
     CLOCK.init();
+    let snapshots = Arc::new(SnapshotStore::default());
 
     // Initialize Workers
     for &core_id in &worker_cores {
@@ -93,7 +94,7 @@ fn main() {
         let stats = Arc::new(WorkerStats::default());
         worker_stats.push((stats.clone(), queue.clone()));
         workers.push((
-            WorkerCore::new(queue, port, config.cooldown_secs, stats),
+            WorkerCore::new(queue, snapshots.clone(), port, config.cooldown_secs, stats),
             core_id,
         ));
     }
@@ -101,7 +102,7 @@ fn main() {
     // Initialize Master
     let canvas = Canvas::new();
     let master_stats = Arc::new(MasterStats::default());
-    let master = MasterCore::new(worker_queues, canvas, master_stats.clone());
+    let master = MasterCore::new(worker_queues, canvas, snapshots, master_stats.clone());
 
     // Spawned before the main thread is pinned, so it does not share its core.
     if let Some(dir) = config.stats_dir {

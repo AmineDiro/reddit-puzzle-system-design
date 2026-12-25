@@ -1,4 +1,4 @@
-use crate::canvas::{CanvasBuffer, CompressedBuffer};
+use crate::canvas::{Pixels, Snapshot, SnapshotStore, blank};
 use crate::const_settings::{
     BROADCAST_CHUNK_SIZE, CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE,
     DIFF_BUFFER_INITIAL_CAPACITY, DIFF_ENTRY_SIZE, FULL_BROADCAST_INTERVAL, IO_URING_BGID,
@@ -30,13 +30,12 @@ pub struct WorkerCore {
     buffer_slab: Vec<u8>,
     transport: TransportState,
     framing: Framing,
-    last_broadcast_index: usize,
+    snapshots: Arc<SnapshotStore>,
+    last_version: u64,
     tx_items: Box<[TxItem]>,
     tx_free_indices: Vec<usize>,
     msghdr: Box<libc::msghdr>,
-    last_sent_canvas: Box<[u8; crate::const_settings::CANVAS_SIZE]>,
-    local_canvas: Box<CanvasBuffer>,
-    local_compressed: Box<CompressedBuffer>,
+    last_sent_canvas: Pixels,
     broadcast_ticks: u32,
     diff_buffer: Vec<u8>,
     last_broadcast_ms: Option<u64>,
@@ -164,6 +163,7 @@ fn submit_and_wait(ring: &IoUring) -> usize {
 impl WorkerCore {
     pub fn new(
         master_queue: Arc<SpscRingBuffer<PixelWrite>>,
+        snapshots: Arc<SnapshotStore>,
         port: u16,
         cooldown_secs: usize,
         stats: Arc<WorkerStats>,
@@ -187,7 +187,8 @@ impl WorkerCore {
             buffer_slab: vec![0; PKT_BUF_SIZE * (IO_URING_NUM_BUFFERS as usize)],
             transport: TransportState::new(),
             framing: Framing::new(port),
-            last_broadcast_index: 0,
+            snapshots,
+            last_version: 0,
             tx_items: tx_items.into_boxed_slice(),
             tx_free_indices,
             msghdr: Box::new(unsafe {
@@ -196,20 +197,7 @@ impl WorkerCore {
                 msghdr.msg_controllen = MSG_CONTROL_LEN as _; // Enough for IP_PKTINFO
                 msghdr
             }),
-            last_sent_canvas: vec![0; crate::const_settings::CANVAS_SIZE]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
-            local_canvas: unsafe {
-                let layout = std::alloc::Layout::new::<CanvasBuffer>();
-                let ptr = std::alloc::alloc_zeroed(layout) as *mut CanvasBuffer;
-                Box::from_raw(ptr)
-            },
-            local_compressed: unsafe {
-                let layout = std::alloc::Layout::new::<CompressedBuffer>();
-                let ptr = std::alloc::alloc_zeroed(layout) as *mut CompressedBuffer;
-                Box::from_raw(ptr)
-            },
+            last_sent_canvas: blank(),
             broadcast_ticks: 0,
             diff_buffer: Vec::with_capacity(DIFF_BUFFER_INITIAL_CAPACITY),
             last_broadcast_ms: None,
@@ -315,13 +303,10 @@ impl WorkerCore {
 
     #[cfg(target_os = "linux")]
     fn handle_broadcast(&mut self) {
-        // We need Acquire ordering to ensure memory visibility of the canvas buffers updated by the master thread (which uses Release).
-        let current_active = crate::canvas::ACTIVE_INDEX.load(std::sync::atomic::Ordering::Acquire);
-        if current_active == self.last_broadcast_index {
+        let Some(snapshot) = self.snapshots.newer_than(self.last_version) else {
             return;
-        }
-
-        self.last_broadcast_index = current_active;
+        };
+        self.last_version = snapshot.version;
         self.broadcast_ticks += 1;
 
         let now_ms = crate::time::CLOCK.now_ms();
@@ -333,9 +318,9 @@ impl WorkerCore {
         }
 
         if self.should_broadcast_full() {
-            self.broadcast_full_canvas(current_active);
+            self.broadcast_full_canvas(&snapshot);
         } else {
-            self.broadcast_canvas_diff(current_active);
+            self.broadcast_canvas_diff(&snapshot);
         }
     }
 
@@ -345,19 +330,9 @@ impl WorkerCore {
     }
 
     #[cfg(target_os = "linux")]
-    fn broadcast_full_canvas(&mut self, active_index: usize) {
-        let (len, new_canvas) = unsafe {
-            let len = crate::canvas::COMPRESSED_LENS[active_index];
-            let canvas = &crate::canvas::BUFFER_POOL[active_index].data;
-            (len, canvas)
-        };
-
-        // NOTE: use heap-allocated local_compressed to avoid ~2MB stack frame
-        unsafe {
-            self.local_compressed.data[..len]
-                .copy_from_slice(&crate::canvas::COMPRESSED_BUFFER_POOL[active_index].data[..len]);
-        }
-        self.last_sent_canvas.copy_from_slice(new_canvas);
+    fn broadcast_full_canvas(&mut self, snapshot: &Snapshot) {
+        let len = snapshot.compressed().len();
+        self.last_sent_canvas.copy_from_slice(&snapshot.pixels[..]);
         self.stats.full_broadcasts.inc();
         self.stats.full_broadcast_bytes.add(len as u64);
 
@@ -368,26 +343,18 @@ impl WorkerCore {
         );
 
         for (_, conn, _) in self.transport.connections.values_mut() {
-            for chunk in self.local_compressed.data[..len].chunks(BROADCAST_CHUNK_SIZE) {
+            for chunk in snapshot.compressed().chunks(BROADCAST_CHUNK_SIZE) {
                 count_enqueue(&self.stats, conn.dgram_send(chunk));
             }
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn broadcast_canvas_diff(&mut self, active_index: usize) {
+    fn broadcast_canvas_diff(&mut self, snapshot: &Snapshot) {
         self.diff_buffer.clear();
 
-        // NOTE: use heap-allocated local_canvas to avoid ~1MB stack frame
-        unsafe {
-            self.local_canvas
-                .data
-                .copy_from_slice(&crate::canvas::BUFFER_POOL[active_index].data)
-        };
-
-        for (i, (&new_pixel, old_pixel)) in self
-            .local_canvas
-            .data
+        for (i, (&new_pixel, old_pixel)) in snapshot
+            .pixels
             .iter()
             .zip(self.last_sent_canvas.iter_mut())
             .enumerate()
@@ -624,9 +591,6 @@ impl WorkerCore {
 
         let mut last_tick_sec = crate::time::CLOCK.now_sec();
         let mut last_timeout_ms = crate::time::CLOCK.now_ms() as u128;
-
-        self.last_broadcast_index =
-            crate::canvas::ACTIVE_INDEX.load(std::sync::atomic::Ordering::Acquire);
 
         // Allocate once outside the loop — avoids a ~1 MB stack frame (Box::new
         // builds the array on the stack before moving it to the heap) every tick.

@@ -1,9 +1,8 @@
-use crate::canvas::Canvas;
-use crate::const_settings::{BROADCAST_INTERVAL_MS, CANVAS_BUFFER_POOL_MASK, MASTER_BATCH_DRAIN};
+use crate::canvas::{Canvas, Publisher, SnapshotStore};
+use crate::const_settings::{BROADCAST_INTERVAL_MS, MASTER_BATCH_DRAIN};
 use crate::spsc::SpscRingBuffer;
 use crate::stats::MasterStats;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy)]
 pub struct PixelWrite {
@@ -83,6 +82,7 @@ pub fn rle_compress(src: &[u8], dst: &mut [u8]) -> usize {
 pub struct MasterCore {
     workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
     pub canvas: Canvas,
+    publisher: Publisher,
     stats: Arc<MasterStats>,
 }
 
@@ -90,16 +90,18 @@ impl MasterCore {
     pub fn new(
         workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
         canvas: Canvas,
+        snapshots: Arc<SnapshotStore>,
         stats: Arc<MasterStats>,
     ) -> Self {
         Self {
             workers,
             canvas,
+            publisher: Publisher::new(snapshots),
             stats,
         }
     }
 
-    pub fn run(&self, core_id: usize) {
+    pub fn run(mut self, core_id: usize) {
         // Pin to physical core using core_affinity
         if core_affinity::set_for_current(core_affinity::CoreId { id: core_id }) {
             // Successfully pinned
@@ -124,22 +126,9 @@ impl MasterCore {
 
             let now = crate::time::CLOCK.now_ms();
             if now.wrapping_sub(last_broadcast_time) >= broadcast_threshold_ms {
-                let current_active = crate::canvas::ACTIVE_INDEX.load(Ordering::Relaxed);
-                let next_active = (current_active + 1) & CANVAS_BUFFER_POOL_MASK;
-
-                self.canvas.snapshot_to_pool(next_active);
-
-                // Compress the snapshot
-                unsafe {
-                    let src = &crate::canvas::BUFFER_POOL[next_active].data;
-                    let dst = &mut crate::canvas::COMPRESSED_BUFFER_POOL[next_active].data;
-                    let compressed_len = rle_compress(src, dst);
-                    crate::canvas::COMPRESSED_LENS[next_active] = compressed_len;
-                    self.stats.snapshots_encoded.inc();
-                    self.stats.snapshot_encoded_bytes.add(compressed_len as u64);
-                }
-
-                crate::canvas::ACTIVE_INDEX.store(next_active, Ordering::Release);
+                let compressed_len = self.publisher.publish(&self.canvas, rle_compress);
+                self.stats.snapshots_encoded.inc();
+                self.stats.snapshot_encoded_bytes.add(compressed_len as u64);
 
                 let interval = now - last_broadcast_time;
                 self.stats.publications.inc();

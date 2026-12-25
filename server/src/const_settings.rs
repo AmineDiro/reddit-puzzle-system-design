@@ -196,13 +196,6 @@ pub const CANVAS_HEIGHT: usize = 1000;
 /// Total number of pixels in the canvas (1 byte per pixel).
 pub const CANVAS_SIZE: usize = CANVAS_WIDTH * CANVAS_HEIGHT;
 
-/// Number of canvas snapshot buffers in the RCU-like pool.
-/// Must be a power of two so the master can advance with a bitmask.
-pub const CANVAS_BUFFER_POOL_SIZE: usize = 16;
-
-/// Bitmask for cycling through the canvas buffer pool indices.
-pub const CANVAS_BUFFER_POOL_MASK: usize = CANVAS_BUFFER_POOL_SIZE - 1;
-
 // ---------------------------------------------------------------------------
 // SPSC Ring Buffer  (worker → master pixel queue)
 // ---------------------------------------------------------------------------
@@ -294,9 +287,9 @@ pub const MEM_CANVAS_COPY: usize = CANVAS_SIZE;
 pub const MEM_PER_WORKER: usize =
     MEM_BUFFER_SLAB + MEM_TX_ITEMS + MEM_COOLDOWN + MEM_TIMING_WHEEL + MEM_CANVAS_COPY;
 
-/// Total buffer pool memory (static, shared across all workers).
-///   CANVAS_BUFFER_POOL_SIZE × CANVAS_SIZE × 3 (raw + compressed + lens).
-pub const MEM_CANVAS_POOL: usize = CANVAS_BUFFER_POOL_SIZE * CANVAS_SIZE * 3;
+/// Snapshots shared by all workers: raw plus worst-case compressed canvas. Two
+/// in the steady state, plus one for each that a slow worker still reads.
+pub const MEM_CANVAS_SNAPSHOTS: usize = 2 * CANVAS_SIZE * 3;
 
 /// Pretty-print the pre-calculated memory budget to stdout.
 pub fn print_mem_footprint(num_workers: usize) {
@@ -334,13 +327,12 @@ pub fn print_mem_footprint(num_workers: usize) {
     println!();
     println!("  Global Shared Memory:");
     println!(
-        "    - Canvas RCU Pool:    {:>8.2} MB ({} slots)",
-        to_mb(MEM_CANVAS_POOL),
-        CANVAS_BUFFER_POOL_SIZE
+        "    - Canvas Snapshots:   {:>8.2} MB",
+        to_mb(MEM_CANVAS_SNAPSHOTS)
     );
     println!("    ----------------------------------");
 
-    let total_est = (MEM_PER_WORKER * num_workers) + MEM_CANVAS_POOL;
+    let total_est = (MEM_PER_WORKER * num_workers) + MEM_CANVAS_SNAPSHOTS;
     println!(
         "  ESTIMATED TOTAL RSS:    {:>8.2} MB (for {} workers)",
         to_mb(total_est),

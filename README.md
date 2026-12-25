@@ -55,17 +55,17 @@ One process, `N` network workers, one canvas writer. Blue is the ingress path (p
   - *Why*: one `submit_and_wait` covers a whole batch of packets instead of one syscall per packet, and a single multishot receive keeps producing completions.
 - **Pinned network workers**: each worker runs one event loop: drain the CQ, let `quiche` handle TLS + QUIC, then fill the SQ. Connections, buffers and cooldowns are private to the worker.
   - *Why*: a shared-nothing design avoids lock contention and cache-line bouncing, and pinning keeps caches warm.
-- **Preallocated worker memory**: about 140 MB per worker is allocated at startup: a 32 MiB RX slab (16,384 x 2 KiB), 65,536 TX slots (about 104 MB), the timing wheel (2.4 MB), its copy of the canvas (1 MB) and the connection tables. The kernel socket buffers, up to 32 MiB each way, come on top.
+- **Preallocated worker memory**: about 140 MB per worker is allocated at startup: a 32 MiB RX slab (16,384 x 2 KiB), 65,536 TX slots (about 104 MB), the timing wheel (2.4 MB) and the connection tables. The kernel socket buffers, up to 32 MiB each way, come on top.
   - *Why*: the server's own packet buffers never hit the allocator on the hot path, and their memory cost is known upfront.
 - **Pixel admission**: a pixel is a 5-byte datagram (`x`, `y`, `color`). The worker checks the connection's 300 s cooldown before forwarding it.
   - *Why*: rejecting early and locally means the master only sees accepted writes. The check is a single bit lookup, and pixels are read from the datagram into a reused buffer without allocating.
-- **300-bucket timing wheel**: one bucket per second; expiring a bucket clears its users from the cooldown bitmap with a bitwise `AND NOT`. The event loop sleeps until I/O arrives, so on wakeup it advances the wheel by *every* second elapsed, capped at one full revolution.
+- **300-bucket timing wheel**: one bucket per second; expiring a bucket clears its users from the cooldown bitmap with a bitwise `AND NOT`. The event loop sleeps until I/O arrives, for at most 10 ms, and on wakeup advances the wheel by *every* second elapsed, capped at one full revolution.
   - *Why*: no per-user timers, and one pass over 8 KiB of bitmap evicts any number of users. The catch-up is needed because an I/O-driven loop is not a periodic timer: ticking once per wakeup would stretch cooldowns on a quiet worker.
 - **One SPSC ring per worker**: accepted pixels go to the master through a 65,536-entry lock-free queue, drained up to 4,096 writes at a time.
   - *Why*: with exactly one producer and one consumer, no locks or CAS loops are needed. The drain cap stops a busy worker from starving the others.
 - **Single-writer master**: one pinned thread owns the 1000 x 1000 canvas (1 byte per pixel) and applies all writes.
   - *Why*: a single writer removes write races, so the canvas needs no locks or per-pixel atomics.
-- **Snapshot pool**: every 100 ms the master copies the canvas into the next of 16 slots, RLE-compresses it, then atomically publishes the slot's index.
+- **Snapshots**: every 100 ms the master copies the canvas into a buffer no worker is reading, RLE-compresses it, then publishes it under a new version number. Workers hold a reference while they read, so a buffer is never overwritten under them.
   - *Why*: workers read a published snapshot while the master keeps writing elsewhere, and compression is done once rather than once per worker. Run detection uses AVX2 or SSE2 on x86-64.
-- **Broadcast**: each worker diffs the new snapshot against the last one it sent and queues only the changed pixels, in chunks of at most 1,200 bytes. Every 60th broadcast is a full RLE canvas instead.
-  - *Why*: diffs keep egress small. Datagrams are unreliable, so the periodic full canvas lets clients recover from lost diffs. 1,200 bytes leaves headroom to fit in one packet.
+- **Broadcast**: each worker diffs the new snapshot against the last one it sent and queues only the changed pixels, in chunks of at most 1,150 bytes. Every 60th broadcast is a full RLE canvas instead.
+  - *Why*: diffs keep egress small. Datagrams are unreliable, so the periodic full canvas lets clients recover from lost diffs. A chunk plus QUIC overhead fits the 1,200-byte UDP payload every QUIC path supports.
