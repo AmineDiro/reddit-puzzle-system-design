@@ -8,14 +8,11 @@ in a Docker volume keyed by commit, so nothing compiles during a measurement.
 import json
 import os
 import platform
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-
-import analyze
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker" / "compose.bench.yml")]
@@ -43,6 +40,10 @@ def sh(*args, check=True, env=None, stdin=None):
     return result.stdout.strip()
 
 
+def git(*args):
+    return sh("git", "-C", str(ROOT), *args)
+
+
 def native_platform():
     arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64"}[platform.machine()]
     return f"linux/{arch}"
@@ -52,7 +53,7 @@ def resolve(revision):
     """Full commit id. WORKTREE means the uncommitted sources as they are now."""
     if revision == "WORKTREE":
         return snapshot_worktree()
-    return sh("git", "-C", str(ROOT), "rev-parse", "--verify", f"{revision}^{{commit}}")
+    return git("rev-parse", "--verify", f"{revision}^{{commit}}")
 
 
 def snapshot_worktree():
@@ -77,7 +78,7 @@ def snapshot_worktree():
 
 
 def describe(commit):
-    return sh("git", "-C", str(ROOT), "log", "-1", "--format=%s", commit)
+    return git("log", "-1", "--format=%s", commit)
 
 
 def ensure_image():
@@ -166,12 +167,8 @@ def environment():
     }
 
 
-def run_once(server, client, config, out_dir, seed=1):
-    """One measurement on a fresh server. Returns the saved record."""
-    out_dir = Path(out_dir).resolve()
-    if out_dir.exists():
-        shutil.rmtree(out_dir)  # an interrupted run of this same slot
-    out_dir.mkdir(parents=True)
+def run(server, client, config, out_dir, seed):
+    """One measurement on a fresh server. Returns what went wrong."""
     env = {
         **os.environ,
         "BENCH_IMAGE": IMAGE,
@@ -201,24 +198,7 @@ def run_once(server, client, config, out_dir, seed=1):
     finally:
         sh(*down, env=env, check=False)
 
-    metrics, problems = analyze.analyze(out_dir, config)
-    problems += [f"{s} exited early" for s in ("server", "loadgen") if s not in running]
-    record = {
-        "server": server,
-        "client": client,
-        "client_subject": describe(client),
-        "server_subject": describe(server),
-        "seed": seed,
-        "config": config,
-        "client_args": env["CLIENT_ARGS"],
-        "server_args": env["SERVER_ARGS"],
-        "environment": environment(),
-        "problems": problems,
-        "metrics": metrics,
-    }
-    # Written last: its presence marks the run as complete.
-    (out_dir / "run.json").write_text(json.dumps(record, indent=2))
-    return record
+    return [f"{s} exited early" for s in ("server", "loadgen") if s not in running]
 
 
 def preflight():

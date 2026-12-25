@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Benchmark every server commit of a range and report what each one changed.
+"""Benchmark one or more commits and report what each one changed.
 
-    python3 bench/campaign.py --baseline SHA --head HEAD --dry-run
-    python3 bench/campaign.py --baseline SHA --head HEAD --scenario realistic --repetitions 3
-    python3 bench/campaign.py --commit SHA
-    python3 bench/campaign.py --inventory ansible/inventory.ini --baseline SHA --head HEAD
+    python3 bench/campaign.py --preflight                   check Docker and io_uring
+    python3 bench/campaign.py HEAD                          one commit
+    python3 bench/campaign.py HEAD~1 HEAD                   compare two commits
+    python3 bench/campaign.py main..HEAD                    every server commit of a range
+    python3 bench/campaign.py --vary client HEAD~1 HEAD     compare load generators
 
-Runs locally in Docker, or on the machines of an Ansible inventory. Only the
-server revision varies: client, scenario and settings are the same for all.
-Rerunning the same command resumes; finished runs are not repeated.
+Runs locally in Docker, or with --inventory on the machines of an Ansible
+inventory. Run the same command again to resume: finished runs are kept.
 """
 
 import argparse
@@ -22,101 +22,94 @@ import sys
 
 import analyze
 import harness
-from client_bench import CONFIG_KEYS, fmt
-from compare import verdict
 
-# The frozen load generator of docs/client_benchmarks.md, plus wire format v2.
-REFERENCE_CLIENT = "09832cc7a05730b884fa83fbeff59ae37893cc52"
-SERVER_PATHS = ["server", "protocol"]
+SERVER_PATHS = ["server", "protocol", "buffer_ring"]
 ATTEMPTS = 2
+# Identical builds differ by up to this much.
+MIN_CHANGE = 0.02
 
 # (metric, title, whether higher is better)
-METRICS = [
-    ("server_cpu_us_per_update", "CPU us/delivered update", False),
-    ("server_bytes_per_update", "Bytes/delivered update", False),
-    ("server_worker_cpu_cores", "Worker CPU cores", False),
-    ("server_busiest_worker", "Busiest worker", False),
-    ("server_rss_mb", "RSS MB", False),
-    ("active_mean", "Connections", True),
-    ("updates_s", "Delivered updates/s", True),
-    ("delivery_ratio", "Delivery ratio", True),
-    ("latency_p50_ms", "P50 latency ms", False),
-    ("latency_p99_ms", "P99 latency ms", False),
-]  # fmt: skip
+METRICS = {
+    "server": [
+        ("server_cpu_us_per_update", "CPU us per delivered update", False),
+        ("server_bytes_per_update", "Bytes per delivered update", False),
+        ("server_worker_cpu_cores", "Worker CPU cores", False),
+        ("server_rss_mb", "Memory MB", False),
+        ("updates_s", "Delivered updates/s", True),
+        ("latency_p50_ms", "P50 latency ms", False),
+        ("latency_p99_ms", "P99 latency ms", False),
+    ],
+    "client": [
+        ("client_cpu_us_per_datagram", "CPU us per datagram", False),
+        ("client_kb_per_conn", "Memory KB per client", False),
+        ("tx_s", "Paints/s", True),
+        ("rx_s", "Received datagrams/s", True),
+        ("lateness_p99_us", "P99 paint delay us", False),
+    ],
+}
+
+OPTIONS = {
+    "clients": int, "processes": int, "endpoints": int, "server_workers": int, "server_cpus": str,
+    "client_cpus": str, "cooldown_secs": int, "ramp_secs": int, "warmup_secs": int, "measure_secs": int,
+    "extra_client_args": str, "extra_server_args": str,
+}  # fmt: skip
 
 
-def git(*args):
-    return harness.sh("git", "-C", str(harness.ROOT), *args)
+def fmt(value):
+    return f"{value:,.0f}" if abs(value) >= 1000 else f"{value:.3g}"
 
 
-def discover(baseline, head):
-    """The baseline and every later commit that changes the server, in order."""
-    changed = git("rev-list", "--reverse", f"{baseline}..{head}", "--", *SERVER_PATHS).split()
-    return [baseline, *(c for c in changed if c != baseline)]
+def expand(revisions):
+    """Commits in the given order. A range means the commit it starts from and
+    every later one that changes the server."""
+    commits = []
+    for revision in revisions:
+        if ".." in revision:
+            start, end = revision.split("..")
+            commits.append(harness.resolve(start))
+            log = harness.git("rev-list", "--reverse", f"{start}..{end or 'HEAD'}", "--", *SERVER_PATHS)
+            commits += log.split()
+        else:
+            commits.append(harness.resolve(revision))
+    return list(dict.fromkeys(commits))
 
 
-def wire_args(commit):
-    """Servers that use the protocol crate speak wire format v2."""
-    manifest = git("show", f"{commit}:server/Cargo.toml")
-    return "--wire v2" if "protocol =" in manifest else "--wire v1"
+def verdict(before, after, higher_is_better):
+    """better or worse if the medians differ enough and no two runs overlap."""
+    change = statistics.median(after) - statistics.median(before)
+    if abs(change) < MIN_CHANGE * abs(statistics.median(before)):
+        return ""
+    if min(after) <= max(before) and min(before) <= max(after):
+        return ""
+    return "better" if (change > 0) == higher_is_better else "worse"
 
 
-def plan(commits, scenarios, repetitions, seed):
-    """All runs. Commits are shuffled within a repetition, so that slow drift
-    of the machine does not favour early or late commits."""
-    rng = random.Random(seed)
-    runs = []
-    for scenario in scenarios:
-        for repetition in range(repetitions):
-            order = list(commits)
-            rng.shuffle(order)
-            runs += [(scenario, repetition, commit) for commit in order]
-    return runs
+def remote(inventory, tags, **variables):
+    """Run ansible/campaign.yml. Files live in /opt/canvas-campaign on the
+    hosts, and only processes the playbook started are ever stopped."""
+    playbook = str(harness.ROOT / "ansible" / "campaign.yml")
+    command = ["ansible-playbook", "-i", inventory, playbook, "--tags", tags, "-e", json.dumps(variables)]
+    subprocess.run(command, check=True)
 
 
-class Local:
-    """Docker on this machine."""
-
-    profile = "local"
-
-    def prepare(self, commits, client):
-        for commit in commits:
-            harness.build(commit, "server")
-        harness.build(client, "client")
-
-    def run(self, server, client, config, slot, seed):
-        return harness.run_once(server, client, config, slot, seed)
+def build(commit, role, inventory):
+    if not inventory:
+        return harness.build(commit, role)
+    archive = harness.RESULTS / f"{commit}.tar.gz"
+    harness.RESULTS.mkdir(exist_ok=True)
+    harness.git("archive", "--format=tar.gz", "-o", str(archive), commit)
+    remote(inventory, "build", commit=commit, build_role=role, archive=str(archive))
 
 
-class Remote:
-    """The machines of an Ansible inventory, through ansible/campaign.yml.
-
-    Everything lives in /opt/canvas-campaign on the hosts, and only processes
-    recorded in its PID files are ever stopped.
-    """
-
-    profile = "remote"
-
-    def __init__(self, inventory):
-        self.inventory = inventory
-
-    def play(self, tags, **variables):
-        command = ["ansible-playbook", "-i", self.inventory, str(harness.ROOT / "ansible" / "campaign.yml")]
-        subprocess.run([*command, "--tags", tags, "-e", json.dumps(variables)], check=True)
-
-    def prepare(self, commits, client):
-        archives = harness.RESULTS / "campaign" / "archives"
-        archives.mkdir(parents=True, exist_ok=True)
-        for commit, role in [*((c, "server") for c in commits), (client, "client")]:
-            archive = archives / f"{commit}.tar.gz"
-            git("archive", "--format=tar.gz", "-o", str(archive), commit)
-            self.play("build", commit=commit, build_role=role, archive=str(archive))
-
-    def run(self, server, client, config, slot, seed):
-        if slot.exists():
-            shutil.rmtree(slot)
-        slot.mkdir(parents=True)
-        self.play(
+def run(server, client, config, slot, seed, inventory):
+    """One measurement. Returns its record, also written to run.json."""
+    if slot.exists():
+        shutil.rmtree(slot)  # an interrupted run
+    slot.mkdir(parents=True)
+    problems = []
+    if inventory:
+        remote(
+            inventory,
             "run",
             server_commit=server,
             client_commit=client,
@@ -127,195 +120,120 @@ class Remote:
             run_secs=config["ramp_secs"] + config["warmup_secs"] + config["measure_secs"] + 5,
             out_dir=str(slot),
         )
-        metrics, problems = analyze.analyze(slot, config)
-        record = {
-            "server": server,
-            "client": client,
-            "seed": seed,
-            "config": config,
-            "problems": problems,
-            "metrics": metrics,
-        }
-        (slot / "run.json").write_text(json.dumps(record, indent=2))
-        return record
+    else:
+        problems = harness.run(server, client, config, slot, seed)
+    metrics, invalid = analyze.analyze(slot, config)
+    record = {
+        "server": server,
+        "client": client,
+        "config": config,
+        "problems": problems + invalid,
+        "metrics": metrics,
+    }
+    # Written last: its presence marks the run as complete.
+    (slot / "run.json").write_text(json.dumps(record, indent=2))
+    return record
 
 
-def measure(backend, server, client, config, slot, seed):
+def measure(server, client, config, slot, seed, inventory):
     """A finished record from disk, or a new run. Invalid runs are repeated."""
     saved = slot / "run.json"
     if saved.exists():
         record = json.loads(saved.read_text())
         if not record["problems"]:
             return record
-    config = {**config, "extra_client_args": f"{config['extra_client_args']} {wire_args(server)}"}
-    for attempt in range(ATTEMPTS):
-        record = backend.run(server, client, config, slot, seed)
+    for _ in range(ATTEMPTS):
+        record = run(server, client, config, slot, seed, inventory)
         if not record["problems"]:
             break
-        print(f"  invalid run {attempt + 1}/{ATTEMPTS}: {'; '.join(record['problems'])}", flush=True)
+        print(f"  invalid run: {'; '.join(record['problems'])}", flush=True)
     return record
 
 
-def values(records, metric):
-    return [r["metrics"][metric] for r in records if r["metrics"].get(metric) is not None]
-
-
-def change(before, after, higher_is_better):
-    """Relative change of the medians, in bold if it is more than noise."""
-    if not before or not after or not statistics.median(before):
-        return "n/a"
-    text = f"{statistics.median(after) / statistics.median(before) - 1:+.1%}"
-    # The word matters: a table must not rely on formatting alone.
-    note = verdict(before, after, higher_is_better)
-    return f"**{text}** {note}" if note in ("better", "worse") else text
-
-
-def report(commits, scenario, valid, invalid, repetitions):
-    lines = [f"## {scenario}", ""]
-    lines += ["| Commit | Change | Valid runs |", "|---|---|---:|"]
-    for commit in commits:
-        lines.append(f"| `{commit[:7]}` | {harness.describe(commit)} | {len(valid[commit])}/{repetitions} |")
-    for commit, problems in invalid:
-        lines.append(f"\nInvalid run of `{commit[:7]}`, not used: {'; '.join(problems)}")
-    for metric, title, better in METRICS:
-        if not any(values(valid[c], metric) for c in commits):
-            continue
-        lines += ["", f"### {title}", ""]
-        lines += ["| Commit | Median | Range | vs parent | vs baseline |", "|---|---:|---:|---:|---:|"]
-        for index, commit in enumerate(commits):
-            mine = values(valid[commit], metric)
-            if not mine:
-                lines.append(f"| `{commit[:7]}` | n/a | | | |")
+def report(commits, records, metrics):
+    """One table per metric; each commit is compared with the one above it."""
+    lines = []
+    for metric, title, higher_is_better in metrics:
+        lines += [f"### {title}", "", "| Commit | Median | Range | Change | Verdict |", "|---|---:|---:|---:|---|"]
+        before = []
+        for commit in commits:
+            valid = [r["metrics"].get(metric) for r in records[commit] if not r["problems"]]
+            values = [v for v in valid if v is not None]
+            name = f"`{commit[:7]}` {harness.describe(commit)}"
+            if not values:
+                lines.append(f"| {name} | n/a | | | |")
                 continue
-            parent = values(valid[commits[index - 1]], metric) if index else []
-            baseline = values(valid[commits[0]], metric) if index else []
-            cells = [
-                fmt(statistics.median(mine)),
-                f"{fmt(min(mine))} to {fmt(max(mine))}",
-                change(parent, mine, better) if index else "",
-                change(baseline, mine, better) if index else "",
-            ]
-            lines.append(f"| `{commit[:7]}` | " + " | ".join(cells) + " |")
-    return "\n".join(lines) + "\n"
-
-
-def plot(commits, scenario, valid, out):
-    """One panel per cost metric: median and range of every commit."""
-    try:
-        import matplotlib
-    except ImportError:
-        print("no plots: run with `uv run --with matplotlib python3 bench/campaign.py ...`")
-        return
-    matplotlib.use("svg")
-    import matplotlib.pyplot as plt
-
-    shown = METRICS[:3]
-    figure, axes = plt.subplots(1, len(shown), figsize=(4 * len(shown), 1.4 + 0.32 * len(commits)), sharey=True)
-    for ax, (metric, title, _) in zip(axes, shown):
-        for y, commit in enumerate(commits):
-            mine = values(valid[commit], metric)
-            if mine:
-                ax.plot([min(mine), max(mine)], [y, y], color="#257de0", linewidth=2, alpha=0.45)
-                ax.plot([statistics.median(mine)], [y], "o", color="#257de0", markersize=8)
-        ax.set_title(title, loc="left", fontsize=10, color="#191919")
-        ax.set_xlim(left=0)
-        ax.spines[["top", "right", "left"]].set_visible(False)
-        ax.tick_params(length=0, colors="#666666")
-        ax.xaxis.grid(True, color="#e7e7e7")
-        ax.set_axisbelow(True)
-    axes[0].set_yticks(range(len(commits)), [f"{harness.describe(c)[:48]}  {c[:7]}" for c in commits], fontsize=8)
-    axes[0].invert_yaxis()
-    figure.tight_layout()
-    figure.savefig(out / f"{scenario}.svg")
-    plt.close(figure)
+            change, note = "", ""
+            if before and statistics.median(before):
+                change = f"{statistics.median(values) / statistics.median(before) - 1:+.1%}"
+                note = verdict(before, values, higher_is_better)
+            spread = f"{fmt(min(values))} to {fmt(max(values))}"
+            lines.append(f"| {name} | {fmt(statistics.median(values))} | {spread} | {change} | {note} |")
+            before = values
+        lines.append("")
+    return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("--inventory", help="Ansible inventory; without it, runs are local in Docker")
-    parser.add_argument("--baseline", help="first commit; all others are also compared to it")
-    parser.add_argument("--head", default="HEAD")
-    parser.add_argument("--commit", help="measure only this commit")
-    parser.add_argument("--client", default=REFERENCE_CLIENT, help="load generator revision")
-    parser.add_argument("--backend", default="uring", choices=["uring", "quinn"], help="load generator backend")
-    parser.add_argument("--scenario", nargs="+", default=["realistic"])
-    parser.add_argument("--repetitions", type=int, default=3)
-    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("commits", nargs="*", help="revisions, ranges A..B, or WORKTREE")
+    parser.add_argument("--preflight", action="store_true", help="check the environment and stop")
     parser.add_argument("--dry-run", action="store_true", help="show the plan and stop")
-    for key in CONFIG_KEYS:
-        kind = str if key.endswith(("cpus", "args")) else int
-        parser.add_argument("--" + key.replace("_", "-"), type=kind)
+    parser.add_argument("--vary", choices=["server", "client"], default="server", help="what the commits are")
+    parser.add_argument("--server", default="HEAD", help="fixed server for --vary client")
+    parser.add_argument("--client", default="HEAD", help="fixed load generator for --vary server")
+    parser.add_argument("--scenario", default="realistic", help="a workload from bench/scenarios.json")
+    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--inventory", help="Ansible inventory; without it, runs are local")
+    for name, kind in OPTIONS.items():
+        parser.add_argument("--" + name.replace("_", "-"), type=kind)
     args = parser.parse_args()
-    if bool(args.commit) == bool(args.baseline):
-        parser.error("give either --baseline (with --head) or --commit")
+    if args.preflight:
+        sys.exit(0 if harness.preflight() else 1)
+    if not args.commits:
+        parser.error("which commits? For example: HEAD~1 HEAD")
 
-    if args.commit:
-        commits = [harness.resolve(args.commit)]
-    else:
-        commits = discover(harness.resolve(args.baseline), harness.resolve(args.head))
-    client = harness.resolve(args.client)
-    backend = Remote(args.inventory) if args.inventory else Local()
-    overrides = {k: getattr(args, k) for k in CONFIG_KEYS}
-    overrides["extra_client_args"] = f"--backend {args.backend} {args.extra_client_args or ''}".strip()
-    configs = {s: harness.load_config(s, backend.profile, overrides) for s in args.scenario}
-    runs = plan(commits, args.scenario, args.repetitions, args.seed)
+    commits = expand(args.commits)
+    fixed_role = "client" if args.vary == "server" else "server"
+    fixed = harness.resolve(getattr(args, fixed_role))
+    config = harness.load_config(
+        args.scenario, "remote" if args.inventory else "local", {k: getattr(args, k) for k in OPTIONS}
+    )
 
-    # Results are shared by all campaigns with the same client and settings.
-    def folder(scenario):
-        key = json.dumps([client, configs[scenario], args.inventory], sort_keys=True)
-        digest = hashlib.sha1(key.encode()).hexdigest()[:8]
-        return harness.RESULTS / "campaign" / f"{scenario}-{backend.profile}-{digest}"
-
-    def slot(scenario, repetition, commit):
-        return folder(scenario) / commit[:12] / str(repetition)
-
-    todo = [r for r in runs if not (slot(*r) / "run.json").exists()]
-    seconds = sum(sum(configs[s][k] for k in ("ramp_secs", "warmup_secs", "measure_secs")) + 12 for s, _, _ in todo)
-    print(f"{len(commits)} commits, {len(runs)} runs, {len(todo)} left, about {seconds / 60:.0f} min")
-    for commit in commits:
-        print(f"  {commit[:7]} {harness.describe(commit)}")
+    # Results are shared by all commands with the same fixed side and settings.
+    key = json.dumps([args.vary, fixed, config, args.inventory], sort_keys=True)
+    out = harness.RESULTS / f"{args.vary}-{args.scenario}-{hashlib.sha1(key.encode()).hexdigest()[:8]}"
+    # Shuffled within a repetition: slow drift must not favour some commits.
+    plan = []
+    for repetition in range(args.repetitions):
+        order = random.Random(repetition).sample(commits, len(commits))
+        plan += [(repetition, commit, out / commit[:12] / str(repetition)) for commit in order]
+    todo = [slot for *_, slot in plan if not (slot / "run.json").exists()]
+    seconds = config["ramp_secs"] + config["warmup_secs"] + config["measure_secs"] + 12
+    print(f"{len(commits)} commits, {len(plan)} runs, {len(todo)} left: about {len(todo) * seconds / 60:.0f} min")
     if args.dry_run:
-        for scenario, config in configs.items():
-            print(f"{scenario}: server {harness.server_args(config)} | client {harness.client_args(config, args.seed)}")
-        for scenario, repetition, commit in todo:
-            print(f"  run {scenario} #{repetition} {commit[:7]}")
+        for commit in commits:
+            print(f"  {commit[:7]} {harness.describe(commit)}")
         return
 
     if todo:
-        backend.prepare(commits, client)
-    valid = {s: {c: [] for c in commits} for s in args.scenario}
-    invalid = {s: [] for s in args.scenario}
-    for number, (scenario, repetition, commit) in enumerate(runs, 1):
-        print(f"[{number}/{len(runs)}] {scenario} #{repetition} {commit[:7]}", flush=True)
-        record = measure(
-            backend, commit, client, configs[scenario], slot(scenario, repetition, commit), args.seed + repetition
-        )
-        if record["problems"]:
-            invalid[scenario].append((commit, record["problems"]))
-        else:
-            valid[scenario][commit].append(record)
+        build(fixed, fixed_role, args.inventory)
+        for commit in commits:
+            build(commit, args.vary, args.inventory)
+    records = {commit: [] for commit in commits}
+    for number, (repetition, commit, slot) in enumerate(plan, 1):
+        print(f"[{number}/{len(plan)}] {commit[:7]}", flush=True)
+        server, client = (commit, fixed) if args.vary == "server" else (fixed, commit)
+        records[commit].append(measure(server, client, config, slot, repetition, args.inventory))
 
-    name = f"{commits[0][:7]}-{commits[-1][:7]}"
-    out = harness.RESULTS / "campaign" / f"report-{name}-{'-'.join(args.scenario)}"
-    out.mkdir(parents=True, exist_ok=True)
-    header = [
-        f"# Server campaign {name}",
-        "",
-        f"Client `{client[:7]}` ({args.backend}), {backend.profile} profile, {args.repetitions} repetitions in",
-        "random order. Bold marks a change above the noise floor with no overlap between runs.",
-        "",
-    ]
-    text = "\n".join(header)
-    for scenario in args.scenario:
-        text += "\n" + report(commits, scenario, valid[scenario], invalid[scenario], args.repetitions)
-        plot(commits, scenario, valid[scenario], out)
-        text += f"\n![Cost per commit]({scenario}.svg)\n"
-    text += f"\nSettings:\n\n```json\n{json.dumps(configs, indent=2)}\n```\n"
-    (out / "report.md").write_text(text)
-    print(text)
-    print("report:", (out / "report.md").relative_to(harness.ROOT))
-    if any(invalid.values()):
-        sys.exit(1)
+    text = f"# {args.scenario}, {args.repetitions} runs each, {fixed_role} `{fixed[:7]}`\n\n"
+    text += report(commits, records, METRICS[args.vary])
+    path = out / f"report-{commits[0][:7]}-{commits[-1][:7]}.md"
+    path.write_text(text)
+    print("\n" + text)
+    print("report:", path.relative_to(harness.ROOT))
+    if any(r["problems"] for runs in records.values() for r in runs):
+        sys.exit("some runs were invalid and are not in the report")
 
 
 if __name__ == "__main__":

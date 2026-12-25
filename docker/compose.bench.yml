@@ -48,7 +48,6 @@ services:
     mem_limit: ${CLIENT_MEMORY:-5g}
     memswap_limit: ${CLIENT_MEMORY:-5g}
     cpuset: ${CLIENT_CPUS}
-    # For --backend uring; applied to every backend alike.
     security_opt:
       - seccomp=${SECCOMP_PROFILE}
     volumes:

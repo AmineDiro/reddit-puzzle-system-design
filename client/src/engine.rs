@@ -8,12 +8,11 @@
 //! packet arrives, a QUIC timer fires or a paint is queued, and leaves it once
 //! it has nothing left to send. Idle sessions are never visited.
 
+use crate::Shared;
 use crate::metrics::LoadMetrics;
 use crate::pending::PendingPaint;
 use crate::schedule::Schedule;
-use crate::wire;
-use crate::workload::{Workload, unix_ms};
-use crate::{Shared, Wire};
+use crate::workload::{CANVAS_WIDTH, Workload, unix_ms};
 use bytes::{Bytes, BytesMut};
 use protocol::{Message, Tracker};
 use quinn_proto::{
@@ -58,7 +57,7 @@ struct Session {
     in_ready_queue: bool,
     /// The one entry in `timers` that counts; others for this slot are stale.
     timer: Option<Instant>,
-    /// Wire v2 only.
+    /// Set once the connection is established.
     sync: Option<Sync>,
 }
 
@@ -90,33 +89,26 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// `clients` are global client indices, spread over `sockets` round-robin.
-    pub fn new(
-        shared: Shared,
-        config: ClientConfig,
-        clients: impl Iterator<Item = usize>,
-        sockets: usize,
-    ) -> Self {
+    /// Clients are spread over `sockets` round-robin.
+    pub fn new(shared: Shared, config: ClientConfig, sockets: usize) -> Self {
         let now = Instant::now();
         let mut actions = BinaryHeap::new();
         let args = &shared.args;
-        let users = clients
-            .enumerate()
-            .map(|(id, client)| {
-                let mut workload = Workload::new(args.workload, args.seed, &args.id, client);
+        let users = (0..args.clients)
+            .map(|id| {
+                let mut workload = Workload::new(args.workload, args.seed, &args.id, id);
                 let random = workload.connection_stream();
                 let connect_at = now + workload.random_ms(0, args.max_conn_jitter);
                 actions.push(Reverse((connect_at, Action::Connect, id)));
-                let wait_from = shared.paint_after.max(connect_at);
                 let first_paint = workload
                     .first_wait(unix_ms() + (connect_at - now).as_millis() as u64)
-                    .map(|wait| wait_from + wait);
+                    .map(|wait| connect_at + wait);
                 User {
                     workload,
                     schedule: Schedule::new(first_paint),
                     random,
                     pending: PendingPaint::default(),
-                    validated: client < args.validate_clients,
+                    validated: id < args.validate_clients,
                     socket: id % sockets,
                     session: None,
                     expires: None,
@@ -302,13 +294,11 @@ impl Engine {
             return;
         };
         session.established = true;
-        if self.shared.args.wire == Wire::V2 {
-            session.sync = Some(Sync {
-                tracker: Tracker::new(self.shared.us_since_start(now) / 1000),
-                counted_synced: false,
-                incoming: Vec::new(),
-            });
-        }
+        session.sync = Some(Sync {
+            tracker: Tracker::new(self.shared.us_since_start(now) / 1000),
+            counted_synced: false,
+            incoming: Vec::new(),
+        });
         let Some(id) = session.user else { return };
         let user = &mut self.users[id];
         // Deadlines from offline time are not owed.
@@ -405,8 +395,8 @@ impl Engine {
         metrics.missed.add(due.missed);
         metrics.record_lateness(due.lateness);
 
-        let pixel = user.workload.pixel();
-        let paint = wire::encode_paint(pixel);
+        let (x, y, color) = user.workload.pixel();
+        let paint = Bytes::copy_from_slice(&protocol::encode_paint(x, y, color));
         let mut queue = session.conn.datagrams();
         // quinn-proto makes room by dropping the oldest unsent datagram.
         let overflow = queue.send_buffer_space() < paint.len();
@@ -416,11 +406,8 @@ impl Engine {
         }
         metrics.tx_pixels.add(1);
         let now_us = self.shared.us_since_start(now);
-        if user.validated
-            && user
-                .pending
-                .track(wire::pixel_index(pixel), pixel.2, now_us)
-        {
+        let index = y as u32 * CANVAS_WIDTH as u32 + x as u32;
+        if user.validated && user.pending.track(index, color, now_us) {
             metrics.paints_unseen.add(1);
         }
         self.mark_ready(slot);
@@ -435,33 +422,32 @@ impl Engine {
         while let Some(datagram) = session.conn.datagrams().recv() {
             metrics.rx_datagrams.add(1);
             metrics.rx_bytes.add(datagram.len() as u64);
-            let Some(user) = session.user.map(|id| &self.users[id]) else {
+            let Some(user) = session.user.map(|id| &mut self.users[id]) else {
                 continue;
             };
-            match &mut session.sync {
-                None if user.validated => {
-                    if let Some(entries) = wire::delta_entries(&datagram) {
-                        validate(user, metrics, now_us, datagram.len() / 5, entries);
-                    }
-                }
-                None => {}
-                Some(sync) => match protocol::parse(&datagram) {
-                    Some(Message::Delta {
-                        sequence,
-                        encoding,
-                        entries,
-                    }) => {
-                        sync.tracker.delta(now_us / 1000, sequence, (), |()| {});
-                        if user.validated {
-                            let count = entries.len() / encoding.entry_size();
-                            validate(user, metrics, now_us, count, encoding.read(entries));
+            let Some(sync) = &mut session.sync else {
+                continue;
+            };
+            match protocol::parse(&datagram) {
+                Some(Message::Delta {
+                    sequence,
+                    encoding,
+                    entries,
+                }) => {
+                    sync.tracker.delta(now_us / 1000, sequence, (), |()| {});
+                    if user.validated {
+                        let count = entries.len() / encoding.entry_size();
+                        metrics.rx_updates.add(count as u64);
+                        let pending = &mut user.pending;
+                        if !pending.is_none()
+                            && encoding.read(entries).any(|entry| pending.matches(entry))
+                        {
+                            metrics.record_latency(pending.take(now_us));
                         }
                     }
-                    Some(Message::Heartbeat { next }) => {
-                        sync.tracker.heartbeat(now_us / 1000, next);
-                    }
-                    None => {}
-                },
+                }
+                Some(Message::Heartbeat { next }) => sync.tracker.heartbeat(now_us / 1000, next),
+                None => {}
             }
         }
         // Broadcasts and heartbeats come often enough to check for gaps here.
@@ -545,21 +531,6 @@ impl Sync {
 fn stop_counting_sync(session: &mut Session, metrics: &LoadMetrics) {
     if session.sync.take().is_some_and(|sync| sync.counted_synced) {
         metrics.synced.sub(1);
-    }
-}
-
-/// Count updates and look for the user's own paint among them.
-fn validate(
-    user: &User,
-    metrics: &LoadMetrics,
-    now_us: u64,
-    count: usize,
-    mut entries: impl Iterator<Item = (u32, u8)>,
-) {
-    metrics.rx_updates.add(count as u64);
-    let pending = &user.pending;
-    if !pending.is_none() && entries.any(|entry| pending.matches(entry)) {
-        metrics.record_latency(pending.take(now_us));
     }
 }
 
@@ -676,19 +647,10 @@ mod tests {
         fn new(options: &str) -> Self {
             let base = "client --target 10.0.0.2:4433 --id test --max-conn-jitter 0 --reconnect";
             let args = Args::parse_from(base.split(' ').chain(options.split_whitespace()));
-            let now = Instant::now();
-            let metrics = Arc::new(LoadMetrics::default());
-            let shared = Shared {
-                addr: args.target.parse().unwrap(),
-                paint_after: now,
-                started: now,
-                metrics: metrics.clone(),
-                args,
-            };
-            let config = tls::build_optimized_config(&shared.args.buffers, shared.args.wire);
-            let clients = shared.clients_of(0);
+            let shared = Shared::new(args);
+            let (metrics, now) = (shared.metrics.clone(), shared.started);
             Self {
-                engine: Engine::new(shared, config, clients, 4),
+                engine: Engine::new(shared, tls::client_config(), 4),
                 server: Server::new(),
                 metrics,
                 now,
@@ -752,8 +714,8 @@ mod tests {
             World::new("--clients 10 --validate-clients 10 --pixels fixed --max-pixel-wait 50");
         world.run(MS * 200);
         assert!(world.metrics.tx_pixels.get() > 0);
-        let mut delta = (200 * 1000 + 100u32).to_le_bytes().to_vec();
-        delta.push(255);
+        let mut delta = protocol::delta_header(protocol::Encoding::Compact, 0).to_vec();
+        protocol::Encoding::Compact.write(200 * 1000 + 100, 255, &mut delta);
         world.server.broadcast(&delta);
         world.run(MS * 5);
         assert_eq!(world.metrics.rx_datagrams.get(), 10);
@@ -763,8 +725,8 @@ mod tests {
     }
 
     #[test]
-    fn wire_v2_recovers_from_lost_deltas() {
-        let options = "--clients 10 --validate-clients 10 --timing idle --wire v2";
+    fn users_recover_from_lost_deltas() {
+        let options = "--clients 10 --validate-clients 10 --timing idle";
         let mut world = World::new(options);
         world.run(MS * 100);
         world.server.send_snapshots(0);

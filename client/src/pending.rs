@@ -1,51 +1,40 @@
 //! Paint-to-visible latency of a user's own paints.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Stop waiting for an own paint to show up after this long.
 const PAINT_VISIBLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The own paint a user is waiting to see broadcast back, if any.
-///
-/// Written by the scheduler and read for every received delta, on the same
-/// thread. Atomics only make it shareable; there is no concurrent access.
 #[derive(Default)]
 pub struct PendingPaint {
-    /// `index << 8 | color`, plus one so that zero means none.
-    key: AtomicU64,
-    /// Send time in microseconds since the worker started.
-    sent_us: AtomicU64,
+    /// `(index, color)` and the send time in microseconds since the start.
+    paint: Option<((u32, u8), u64)>,
 }
 
 impl PendingPaint {
-    fn key(index: u32, color: u8) -> u64 {
-        ((index as u64) << 8 | color as u64) + 1
-    }
-
     pub fn is_none(&self) -> bool {
-        self.key.load(Ordering::Relaxed) == 0
+        self.paint.is_none()
     }
 
-    pub fn matches(&self, (index, color): (u32, u8)) -> bool {
-        self.key.load(Ordering::Relaxed) == Self::key(index, color)
+    pub fn matches(&self, entry: (u32, u8)) -> bool {
+        self.paint.is_some_and(|(paint, _)| paint == entry)
     }
 
     /// Stop waiting; returns how long the paint has been on its way.
-    pub fn take(&self, now_us: u64) -> Duration {
-        self.key.store(0, Ordering::Relaxed);
-        Duration::from_micros(now_us - self.sent_us.load(Ordering::Relaxed))
+    pub fn take(&mut self, now_us: u64) -> Duration {
+        let sent_us = self.paint.take().map_or(now_us, |(_, sent_us)| sent_us);
+        Duration::from_micros(now_us - sent_us)
     }
 
     /// Wait for this paint, unless one is already on its way. At high paint
     /// rates this samples latency instead of biasing it. Returns true if an
     /// older paint was given up on.
-    pub fn track(&self, index: u32, color: u8, now_us: u64) -> bool {
-        let age = now_us - self.sent_us.load(Ordering::Relaxed);
-        let expired = !self.is_none() && age > PAINT_VISIBLE_TIMEOUT.as_micros() as u64;
-        if self.is_none() || expired {
-            self.key.store(Self::key(index, color), Ordering::Relaxed);
-            self.sent_us.store(now_us, Ordering::Relaxed);
+    pub fn track(&mut self, index: u32, color: u8, now_us: u64) -> bool {
+        let timeout = PAINT_VISIBLE_TIMEOUT.as_micros() as u64;
+        let expired = self.paint.is_some_and(|(_, sent)| now_us - sent > timeout);
+        if self.paint.is_none() || expired {
+            self.paint = Some(((index, color), now_us));
         }
         expired
     }
@@ -57,7 +46,7 @@ mod tests {
 
     #[test]
     fn pending_paint_tracks_one_at_a_time() {
-        let pending = PendingPaint::default();
+        let mut pending = PendingPaint::default();
         assert!(pending.is_none());
         assert!(!pending.track(0, 0, 100));
         assert!(!pending.track(7, 7, 200)); // ignored, one is on its way
@@ -68,7 +57,7 @@ mod tests {
 
     #[test]
     fn pending_paint_gives_up_after_the_timeout() {
-        let pending = PendingPaint::default();
+        let mut pending = PendingPaint::default();
         pending.track(1, 1, 0);
         assert!(!pending.track(2, 2, 9_000_000));
         assert!(pending.track(3, 3, 10_000_001));

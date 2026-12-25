@@ -8,7 +8,7 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CANVAS_WIDTH: u16 = 1000;
+pub const CANVAS_WIDTH: u16 = 1000;
 const CANVAS_HEIGHT: u16 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]

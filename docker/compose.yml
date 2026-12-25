@@ -1,5 +1,9 @@
 # Server and one load generator on one Linux host.
 # From the repository root: docker compose -f docker/compose.yml up --build
+#
+# Optional variables: WORKERS, CLIENTS, and SERVER_CPUS and CLIENT_CPUS to pin
+# the containers to cores. The original setup on a Ryzen 3600X:
+#   SERVER_CPUS=0-2,6-8 CLIENT_CPUS=3,9 WORKERS=5 CLIENTS=20000
 name: canvas
 networks:
   canvas_net:
@@ -32,10 +36,8 @@ services:
     networks:
       canvas_net:
         ipv4_address: 10.5.0.10
-    # Bind to CCX 0 (Threads 0,1,2 and siblings 6,7,8)
-    cpuset: "0,1,2,6,7,8"
-    # 1 master thread + 5 worker threads
-    command: ["server", "--workers", "5"]
+    cpuset: "${SERVER_CPUS:-}"
+    command: ["server", "--workers", "${WORKERS:-2}"]
     ports:
       - "4433:4433/udp"
 
@@ -48,8 +50,7 @@ services:
     networks:
       canvas_net:
         ipv4_address: 10.5.0.2
-    # Bind to unique cores in CCX 1 to avoid contention
-    cpuset: "3,9"
+    cpuset: "${CLIENT_CPUS:-}"
     volumes:
       - ../test_results:/metrics
-    command: ["./loadgen", "--target", "https://10.5.0.10:4433", "--clients", "20000", "--id", "worker_1", "--max-conn-jitter", "30000", "--min-pixel-wait", "20", "--max-pixel-wait", "20"]
+    command: ["./loadgen", "--target", "10.5.0.10:4433", "--clients", "${CLIENTS:-1000}", "--id", "worker_1", "--max-conn-jitter", "30000", "--min-pixel-wait", "20", "--max-pixel-wait", "20"]
