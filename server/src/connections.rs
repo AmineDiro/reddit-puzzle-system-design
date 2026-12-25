@@ -7,6 +7,7 @@ use crate::snapshot::SnapshotSender;
 use quiche::Connection;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 pub struct Session {
     pub conn: Connection,
@@ -24,6 +25,9 @@ pub struct Session {
 pub struct Connections {
     /// Boxed: a slot is one pointer, and sessions never move.
     slots: Vec<Option<Box<Session>>>,
+    /// When each slot needs a visit even if no packet comes. Apart from the
+    /// sessions, so that looking for the few that are due reads little memory.
+    timers: Vec<Option<Instant>>,
     /// Slots below `slots.len()` that are empty.
     free: Vec<u32>,
     by_id: FxHashMap<Vec<u8>, u32>,
@@ -36,6 +40,7 @@ impl Connections {
     pub fn new(capacity: usize) -> Self {
         Self {
             slots: Vec::with_capacity(capacity),
+            timers: Vec::with_capacity(capacity),
             free: Vec::new(),
             ready: VecDeque::with_capacity(capacity),
             by_id: FxHashMap::with_capacity_and_hasher(2 * capacity, Default::default()),
@@ -76,6 +81,7 @@ impl Connections {
             }
             None => {
                 self.slots.push(session);
+                self.timers.push(None);
                 self.slots.len() as u32 - 1
             }
         };
@@ -95,6 +101,7 @@ impl Connections {
         self.slots.get_mut(slot as usize)?.as_deref_mut()
     }
 
+    #[cfg(test)]
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (u32, &mut Session)> {
         let slots = self.slots.iter_mut().enumerate();
         slots.filter_map(|(slot, session)| Some((slot as u32, session.as_deref_mut()?)))
@@ -155,15 +162,32 @@ impl Connections {
                 self.by_id.remove(&id);
             }
         }
+        self.timers[slot as usize] = None;
         self.free.push(slot);
     }
 
-    /// Remove closed connections, telling `forget` about each one.
-    pub fn remove_closed(&mut self, mut forget: impl FnMut(u32)) {
-        for slot in 0..self.slots.len() as u32 {
-            if self.get_mut(slot).is_some_and(|s| s.conn.is_closed()) {
-                forget(slot);
-                self.remove(slot);
+    /// Call after serving a connection: every event that moves its timer or
+    /// closes it also puts it in the ready queue. Returns true if it is gone.
+    pub fn served(&mut self, slot: u32) -> bool {
+        let Some(session) = self.get_mut(slot) else {
+            return true;
+        };
+        let (closed, timer) = (session.conn.is_closed(), session.conn.timeout_instant());
+        self.timers[slot as usize] = timer;
+        if closed {
+            self.remove(slot);
+        }
+        closed
+    }
+
+    /// Tell the connections whose timer has expired.
+    pub fn run_timers(&mut self, now: Instant) {
+        for slot in 0..self.timers.len() {
+            if self.timers[slot].is_some_and(|at| at <= now)
+                && let Some(session) = self.get_mut(slot as u32)
+            {
+                session.conn.on_timeout();
+                self.mark_ready(slot as u32);
             }
         }
     }
@@ -242,6 +266,22 @@ mod tests {
         assert_eq!(table.insert(connection(), [cid(50), cid(51)]), Some(0));
         table.mark_ready(0);
         assert_eq!(drain(&mut table), [0]);
+    }
+
+    #[test]
+    fn only_expired_timers_make_a_connection_ready() {
+        let mut table = Connections::new(1);
+        let slot = table.insert(connection(), [cid(1), cid(2)]).unwrap();
+        let session = table.get_mut(slot).unwrap();
+        session.conn.send(&mut [0; 1500]).unwrap();
+        let resend_at = session.conn.timeout_instant().unwrap();
+        assert!(!table.served(slot));
+
+        table.run_timers(Instant::now());
+        assert!(table.next_ready().is_none());
+        std::thread::sleep(resend_at - Instant::now());
+        table.run_timers(Instant::now());
+        assert_eq!(table.next_ready().unwrap().0, slot);
     }
 
     #[test]

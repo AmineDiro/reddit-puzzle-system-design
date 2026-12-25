@@ -37,8 +37,6 @@ pub struct WorkerCore {
     tx_items: Box<[TxItem]>,
     tx_free_indices: Vec<usize>,
     msghdr: Box<libc::msghdr>,
-    /// Connections whose timer fired; empty between turns.
-    expired: Vec<u32>,
     stats: Arc<WorkerStats>,
 }
 
@@ -194,7 +192,6 @@ impl WorkerCore {
                 msghdr.msg_controllen = MSG_CONTROL_LEN as _; // Enough for IP_PKTINFO
                 msghdr
             }),
-            expired: Vec::new(),
             stats,
         }
     }
@@ -453,6 +450,9 @@ impl WorkerCore {
                     }
                 }
             }
+            if self.transport.connections.served(slot) {
+                self.gate.forget(slot);
+            }
         }
         sqes_added
     }
@@ -463,24 +463,7 @@ impl WorkerCore {
 
         // Throttle to every CONN_TIMEOUT_THROTTLE_MS to save massive CPU overhead on 40k+ connections
         if now_ms - *last_timeout_ms >= CONN_TIMEOUT_THROTTLE_MS {
-            let now = Instant::now();
-            let mut established = 0;
-            for (slot, session) in self.transport.connections.iter_mut() {
-                if session.conn.timeout_instant().is_some_and(|at| at <= now) {
-                    session.conn.on_timeout();
-                    self.expired.push(slot);
-                }
-                established += session.conn.is_established() as u64;
-            }
-            for slot in self.expired.drain(..) {
-                self.transport.connections.mark_ready(slot);
-            }
-            self.stats.established.set(established);
-
-            let gate = &mut self.gate;
-            self.transport
-                .connections
-                .remove_closed(|id| gate.forget(id));
+            self.transport.connections.run_timers(Instant::now());
             self.stats
                 .connections
                 .set(self.transport.connections.len() as u64);

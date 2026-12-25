@@ -66,8 +66,6 @@ macro_rules! counters {
 counters! {
     /// Counters owned by one network worker. Cumulative unless marked gauge.
     WorkerStats {
-        /// Gauge: connections that completed the handshake.
-        established,
         /// Gauge: all tracked connections, including handshaking and draining.
         connections,
         udp_rx_packets,
@@ -158,12 +156,12 @@ mod tests {
     #[test]
     fn counters_line_up_with_their_names() {
         let stats = WorkerStats::default();
-        stats.established.set(7);
+        stats.connections.set(7);
         stats.refused_packets.set(9);
 
         let values = stats.values();
         assert_eq!(values.len(), WorkerStats::NAMES.len());
-        assert_eq!(WorkerStats::NAMES[0], "established");
+        assert_eq!(WorkerStats::NAMES[0], "connections");
         assert_eq!(values[0], 7);
         assert_eq!(*values.last().unwrap(), 9);
     }

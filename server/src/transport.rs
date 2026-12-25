@@ -378,9 +378,7 @@ mod tests {
             std::thread::sleep(conn.timeout().unwrap());
             conn.on_timeout();
         }
-        let mut forgotten = Vec::new();
-        server.connections.remove_closed(|id| forgotten.push(id));
-        assert_eq!(forgotten, [0]);
+        assert!(server.connections.served(0));
         assert!(server.connections.is_empty());
     }
 
