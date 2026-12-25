@@ -33,7 +33,7 @@ pub enum Timing {
     Burst,
 }
 
-#[derive(Args, Clone, Debug)]
+#[derive(Args, Clone, Copy, Debug)]
 pub struct WorkloadArgs {
     #[arg(long, value_enum, default_value = "fixed")]
     pub pixels: Pixels,

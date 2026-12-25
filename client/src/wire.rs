@@ -6,18 +6,32 @@
 //! index order and every index is on the canvas. RLE chunks carry no offset,
 //! so once one is lost the canvas cannot be rebuilt.
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 
 const CANVAS_WIDTH: u32 = 1000;
 const CANVAS_SIZE: u32 = 1_000_000;
 const ENTRY_SIZE: usize = 5;
 
-pub fn encode_paint((x, y, color): (u16, u16, u8)) -> Bytes {
-    let mut buf = [0u8; 5];
-    buf[0..2].copy_from_slice(&x.to_ne_bytes());
-    buf[2..4].copy_from_slice(&y.to_ne_bytes());
-    buf[4] = color;
-    Bytes::copy_from_slice(&buf)
+/// Paint requests carved out of one allocation at a time.
+const PAINTS_PER_BLOCK: usize = 1024;
+
+/// Encodes paint requests without a heap allocation for each one.
+#[derive(Default)]
+pub struct PaintEncoder {
+    block: BytesMut,
+}
+
+impl PaintEncoder {
+    pub fn encode(&mut self, (x, y, color): (u16, u16, u8)) -> Bytes {
+        if self.block.capacity() < ENTRY_SIZE {
+            // Reuses the block if every paint carved from it has been sent.
+            self.block.reserve(ENTRY_SIZE * PAINTS_PER_BLOCK);
+        }
+        self.block.put_u16_ne(x);
+        self.block.put_u16_ne(y);
+        self.block.put_u8(color);
+        self.block.split().freeze()
+    }
 }
 
 pub fn pixel_index((x, y, _): (u16, u16, u8)) -> u32 {
@@ -52,6 +66,19 @@ mod tests {
             out.push(*color);
         }
         out
+    }
+
+    #[test]
+    fn encodes_paints_across_blocks() {
+        let mut encoder = PaintEncoder::default();
+        let paints: Vec<Bytes> = (0..3000).map(|i| encoder.encode((i, 7, 9))).collect();
+        for (i, paint) in paints.iter().enumerate() {
+            let [a, b, c, d, color] = paint[..] else {
+                panic!("wrong size")
+            };
+            assert_eq!(u16::from_ne_bytes([a, b]), i as u16);
+            assert_eq!((u16::from_ne_bytes([c, d]), color), (7, 9));
+        }
     }
 
     #[test]

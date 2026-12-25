@@ -1,6 +1,7 @@
 use clap::Parser;
 use quinn::Endpoint;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -12,6 +13,7 @@ mod workload;
 
 use metrics::LoadMetrics;
 use schedule::Schedule;
+use wire::PaintEncoder;
 use workload::{Workload, WorkloadArgs};
 
 /// Load generator. The defaults reproduce the original fixed-pixel workload.
@@ -75,26 +77,30 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-async fn simulate_user(
-    endpoint: Endpoint,
-    addr: std::net::SocketAddr,
-    metrics: Arc<LoadMetrics>,
-    args: Arc<Args>,
+/// Everything the simulated users of this process have in common.
+struct Shared {
+    args: Args,
+    addr: SocketAddr,
     paint_after: Instant,
-    client: usize,
-) {
-    let mut workload = Workload::new(args.workload.clone(), args.seed, &args.id, client);
+    metrics: Arc<LoadMetrics>,
+    encoder: Mutex<PaintEncoder>,
+}
+
+async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
+    let args = &shared.args;
+    let metrics = &shared.metrics;
+    let mut workload = Workload::new(args.workload, args.seed, &args.id, client);
     sleep(workload.random_ms(0, args.max_conn_jitter)).await;
 
     // Kept across reconnects: a returning user is still in the same cycle.
     let first_paint = workload
         .first_wait(unix_ms())
-        .map(|wait| paint_after.max(Instant::now()) + wait);
+        .map(|wait| shared.paint_after.max(Instant::now()) + wait);
     let mut schedule = Schedule::new(first_paint);
     let sampled = client < QUEUE_SAMPLE_CLIENTS;
 
     loop {
-        let connected = match endpoint.connect(addr, "localhost") {
+        let connected = match endpoint.connect(shared.addr, "localhost") {
             Ok(connecting) => connecting.await.ok(),
             Err(_) => None,
         };
@@ -106,7 +112,7 @@ async fn simulate_user(
                     .then(|| Instant::now() + workload.random_ms(1, 2 * args.churn_lifetime_ms));
                 let outcome = run_session(
                     &conn,
-                    &metrics,
+                    &shared,
                     &mut workload,
                     &mut schedule,
                     lifetime,
@@ -136,12 +142,13 @@ async fn simulate_user(
 
 async fn run_session(
     conn: &quinn::Connection,
-    metrics: &LoadMetrics,
+    shared: &Shared,
     workload: &mut Workload,
     schedule: &mut Schedule,
     lifetime: Option<Instant>,
     sampled: bool,
 ) -> Outcome {
+    let metrics = &shared.metrics;
     let mut pending: Option<PendingPaint> = None;
     // One timer, reset in place, serves both painting and churn.
     let far = Instant::now() + Duration::from_secs(365 * 86400);
@@ -186,7 +193,7 @@ async fn run_session(
                 metrics.record_lateness(due.lateness);
 
                 let pixel = workload.pixel();
-                let paint = wire::encode_paint(pixel);
+                let paint = shared.encoder.lock().unwrap().encode(pixel);
                 // Quinn makes room by dropping the oldest unsent datagram.
                 let overflow = conn.datagram_send_buffer_space() < paint.len();
                 if conn.send_datagram(paint).is_err() {
@@ -215,7 +222,7 @@ async fn run_session(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let args = Arc::new(Args::parse());
+    let args = Args::parse();
     let addr = args
         .target
         .trim_start_matches("https://")
@@ -236,14 +243,18 @@ async fn main() {
     metrics::spawn_csv_exporter(metrics.clone(), &args.id, &args.metrics_dir);
 
     println!("Starting {} with {args:?}", args.id);
-    let paint_after = Instant::now() + Duration::from_millis(args.warmup_ms);
-    for client in 0..args.clients {
+    let clients = args.clients;
+    let shared = Arc::new(Shared {
+        paint_after: Instant::now() + Duration::from_millis(args.warmup_ms),
+        args,
+        addr,
+        metrics,
+        encoder: Mutex::default(),
+    });
+    for client in 0..clients {
         tokio::spawn(simulate_user(
             endpoints[client % endpoints.len()].clone(),
-            addr,
-            metrics.clone(),
-            args.clone(),
-            paint_after,
+            shared.clone(),
             client,
         ));
     }
