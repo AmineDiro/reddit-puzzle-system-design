@@ -3,6 +3,7 @@ pub mod config;
 pub mod const_settings;
 pub mod cooldown;
 pub mod master;
+pub mod paint;
 pub mod spsc;
 pub mod stats;
 pub mod time;

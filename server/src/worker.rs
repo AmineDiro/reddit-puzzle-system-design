@@ -1,16 +1,14 @@
 use crate::canvas::{CanvasBuffer, CompressedBuffer};
 use crate::const_settings::{
-    BROADCAST_CHUNK_SIZE, CANVAS_HEIGHT, CANVAS_WIDTH, CONN_TIMEOUT_THROTTLE_MS,
-    DGRAM_MAX_SEND_SIZE, DIFF_BUFFER_INITIAL_CAPACITY, DIFF_ENTRY_SIZE, FULL_BROADCAST_INTERVAL,
-    IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE,
-    SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY,
-    WORKER_MAX_WAIT_MS,
+    BROADCAST_CHUNK_SIZE, CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE,
+    DIFF_BUFFER_INITIAL_CAPACITY, DIFF_ENTRY_SIZE, FULL_BROADCAST_INTERVAL, IO_URING_BGID,
+    IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE,
+    SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY, WORKER_MAX_WAIT_MS,
 };
-use crate::cooldown::CooldownArray;
 use crate::master::PixelWrite;
+use crate::paint::{Outcome, PaintGate};
 use crate::spsc::SpscRingBuffer;
 use crate::stats::WorkerStats;
-use crate::timing_wheel::TimingWheel;
 use crate::transport::TransportState;
 #[cfg(target_os = "linux")]
 use io_uring::{IoUring, opcode, types};
@@ -27,8 +25,7 @@ pub struct TxItem {
 
 pub struct WorkerCore {
     master_queue: Arc<SpscRingBuffer<PixelWrite>>,
-    cooldown_master: CooldownArray,
-    timing_wheel: Box<TimingWheel>,
+    gate: PaintGate,
     port: u16,
     buffer_slab: Vec<u8>,
     transport: TransportState,
@@ -178,8 +175,7 @@ impl WorkerCore {
 
         Self {
             master_queue,
-            cooldown_master: CooldownArray::new(),
-            timing_wheel: Box::new(TimingWheel::with_ticks(cooldown_secs)),
+            gate: PaintGate::new(cooldown_secs),
             port,
             buffer_slab: vec![0; PKT_BUF_SIZE * (IO_URING_NUM_BUFFERS as usize)],
             transport: TransportState::new(),
@@ -305,8 +301,7 @@ impl WorkerCore {
 
         if now_sec > *last_tick_sec {
             // A stalled worker may have missed several ticks: catch up on all.
-            self.timing_wheel
-                .advance(now_sec - *last_tick_sec, &mut self.cooldown_master);
+            self.gate.advance(now_sec - *last_tick_sec);
             *last_tick_sec = now_sec;
         }
     }
@@ -443,25 +438,16 @@ impl WorkerCore {
         {
             for p in pixels {
                 self.stats.pixels_received.inc();
-                if !self.cooldown_master.is_on_cooldown(user_id) {
-                    self.cooldown_master.set_cooldown(user_id);
-                    self.timing_wheel.add_cooldown(user_id);
-                    let valid = (p.x as usize) < CANVAS_WIDTH && (p.y as usize) < CANVAS_HEIGHT;
-                    let pushed = self
-                        .master_queue
-                        .push(PixelWrite {
-                            x: p.x,
-                            y: p.y,
-                            color: p.color,
-                        })
-                        .is_ok();
-                    match (valid, pushed) {
-                        (false, _) => self.stats.pixels_rejected_invalid.inc(),
-                        (true, false) => self.stats.spsc_dropped.inc(),
-                        (true, true) => self.stats.pixels_accepted.inc(),
-                    }
-                } else {
-                    self.stats.pixels_rejected_cooldown.inc();
+                let pixel = PixelWrite {
+                    x: p.x,
+                    y: p.y,
+                    color: p.color,
+                };
+                match self.gate.paint(user_id, pixel, &self.master_queue) {
+                    Outcome::Accepted => self.stats.pixels_accepted.inc(),
+                    Outcome::OnCooldown => self.stats.pixels_rejected_cooldown.inc(),
+                    Outcome::Invalid => self.stats.pixels_rejected_invalid.inc(),
+                    Outcome::QueueFull => self.stats.spsc_dropped.inc(),
                 }
             }
         }
