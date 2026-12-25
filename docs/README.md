@@ -1,6 +1,8 @@
 # Documentation
 
-- [hetzner_setup.md](hetzner_setup.md): tuning bare-metal machines by hand. `ansible/` automates it.
-- [optimization_plan.md](optimization_plan.md): findings, order of work and validation levels of the optimization campaign.
-- [client_benchmarks.md](client_benchmarks.md): how the load generator was optimized and what each change measured.
-- `figures/`: the architecture diagram, earlier load reports and flame graphs.
+- [server_benchmarks.md](server_benchmarks.md): what we changed in the server and what each change did.
+- [client_benchmarks.md](client_benchmarks.md): the same for the load generator.
+- [hetzner_setup.md](hetzner_setup.md): how to tune real machines by hand. `ansible/` does this for you.
+- `figures/`: the architecture picture and older load reports.
+
+To run benchmarks, see [bench/README.md](../bench/README.md).

@@ -116,21 +116,19 @@ ansible/
 
 ## Comparing commits
 
-`bench/campaign.py` measures every server commit of a range with one fixed load
-generator and writes a report with plots. Without `--inventory` it runs locally
-in Docker; with it, `campaign.yml` drives the machines configured above.
+`bench/campaign.py` measures commits one after the other. With `--inventory` it
+uses the machines set up above. **This has not been tried on real machines yet.**
+
+Run `site.yml` once before. Then:
 
 ```bash
-# What would run, without touching any machine
-python3 bench/campaign.py --inventory ansible/inventory.ini --baseline <sha> --head <sha> --dry-run
-# Run, or resume after an interruption
-uv run --with matplotlib python3 bench/campaign.py --inventory ansible/inventory.ini \
-    --baseline <sha> --head <sha> --scenario realistic --repetitions 3
+python3 bench/campaign.py HEAD~1 HEAD --inventory ansible/inventory.ini --dry-run   # show the plan
+python3 bench/campaign.py HEAD~1 HEAD --inventory ansible/inventory.ini             # run it
 ```
 
-- Run `site.yml` once before, for the toolchain, network and kernel settings.
-- Sources are copied from your machine, so commits need not be pushed.
-- Everything stays in `/opt/canvas-campaign`. Only processes the campaign
-  started are stopped, and it refuses to start if port 4433 is in use.
-- Measurement windows are cut by timestamp: all machines need synchronized clocks.
-- The remote playbook has not been run on real machines yet.
+- The script copies the sources from your machine. You do not need to push.
+- All files stay in `/opt/canvas-campaign`.
+- It stops only programs it started itself. It does not start if port 4433 is in use.
+- The clocks of all machines must agree.
+
+[bench/README.md](../bench/README.md) explains the results.

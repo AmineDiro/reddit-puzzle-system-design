@@ -4,7 +4,7 @@
     python3 bench/campaign.py --preflight                   check Docker and io_uring
     python3 bench/campaign.py HEAD                          one commit
     python3 bench/campaign.py HEAD~1 HEAD                   compare two commits
-    python3 bench/campaign.py main..HEAD                    every server commit of a range
+    python3 bench/campaign.py A..HEAD                       every server commit of a range
     python3 bench/campaign.py --vary client HEAD~1 HEAD     compare load generators
 
 Runs locally in Docker, or with --inventory on the machines of an Ansible
