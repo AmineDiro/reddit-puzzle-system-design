@@ -2,7 +2,7 @@ use clap::Parser;
 use core_affinity::CoreId;
 use quinn::Endpoint;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -16,7 +16,6 @@ mod workload;
 use metrics::LoadMetrics;
 use schedule::Schedule;
 use socket::BufferArgs;
-use wire::PaintEncoder;
 use workload::{Workload, WorkloadArgs};
 
 /// Load generator. The defaults reproduce the original fixed-pixel workload.
@@ -92,7 +91,6 @@ struct Shared {
     addr: SocketAddr,
     paint_after: Instant,
     metrics: Arc<LoadMetrics>,
-    encoder: Mutex<PaintEncoder>,
 }
 
 async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
@@ -202,7 +200,7 @@ async fn run_session(
                 metrics.record_lateness(due.lateness);
 
                 let pixel = workload.pixel();
-                let paint = shared.encoder.lock().unwrap().encode(pixel);
+                let paint = wire::encode_paint(pixel);
                 // Quinn makes room by dropping the oldest unsent datagram.
                 let overflow = conn.datagram_send_buffer_space() < paint.len();
                 if conn.send_datagram(paint).is_err() {
@@ -286,7 +284,6 @@ fn main() {
             addr,
             paint_after,
             metrics: Arc::default(),
-            encoder: Mutex::default(),
         };
         metrics.push(shared.metrics.clone());
         // Several processes on one machine would all pin to the first cores.
