@@ -1,19 +1,9 @@
-pub mod canvas;
-pub mod const_settings;
-pub mod cooldown;
-pub mod master;
-pub mod spsc;
-pub mod time;
-pub mod timing_wheel;
-pub mod transport;
-pub mod worker;
-
-use crate::canvas::Canvas;
-use crate::const_settings::{SERVER_PORT, print_mem_footprint};
-use crate::master::{MasterCore, PixelWrite};
-use crate::spsc::SpscRingBuffer;
-use crate::time::CLOCK;
-use crate::worker::WorkerCore;
+use server::canvas::Canvas;
+use server::const_settings::{SERVER_PORT, print_mem_footprint};
+use server::master::{MasterCore, PixelWrite};
+use server::spsc::SpscRingBuffer;
+use server::time::CLOCK;
+use server::worker::WorkerCore;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
