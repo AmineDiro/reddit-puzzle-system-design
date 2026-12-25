@@ -7,9 +7,9 @@
 //! Unlike Quinn, packets are sent without ECN marks. The benchmark server does
 //! not report ECN, so Quinn stops marking after the handshake as well.
 
-use crate::buffer_ring::BufferRing;
 use crate::engine::Engine;
 use crate::{Shared, socket, tls};
+use buffer_ring::BufferRing;
 use bytes::Bytes;
 use io_uring::types::{Fd, SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};

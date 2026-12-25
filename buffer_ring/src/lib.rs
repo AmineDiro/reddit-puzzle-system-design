@@ -3,6 +3,7 @@
 //! The kernel takes buffers from the ring as packets arrive and the owner puts
 //! them back with two memory writes, without a submission entry or completion.
 //! Payloads are still copied from the socket into these buffers.
+#![cfg(target_os = "linux")]
 
 use io_uring::IoUring;
 use io_uring::types::BufRingEntry;
@@ -123,5 +124,72 @@ impl BufferRing {
             let tail = BufRingEntry::tail(entries).cast::<AtomicU16>();
             (*tail).store(self.tail, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use io_uring::{cqueue, opcode, types::Fd};
+    use std::net::UdpSocket;
+    use std::os::fd::AsRawFd;
+
+    /// More packets than buffers, so every buffer is used several times and
+    /// the positions in the ring wrap around.
+    #[test]
+    fn buffers_are_received_into_and_reused() {
+        let mut ring = IoUring::new(8).unwrap();
+        // SAFETY: `buffers` is declared after `ring` but outlives its use: the
+        // receive below has ended and nothing else is submitted.
+        let mut buffers = unsafe { BufferRing::register(&ring, 3, 4, 64) }.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(receiver.local_addr().unwrap()).unwrap();
+
+        let mut used = [0; 4];
+        for n in 0..40u8 {
+            sender.send(&[n; 10]).unwrap();
+            let receive = opcode::Recv::new(Fd(receiver.as_raw_fd()), std::ptr::null_mut(), 64)
+                .buf_group(3)
+                .build()
+                .flags(io_uring::squeue::Flags::BUFFER_SELECT);
+            // SAFETY: the operation only refers to the registered buffers.
+            unsafe { ring.submission().push(&receive) }.unwrap();
+            ring.submit_and_wait(1).unwrap();
+            let done = ring.completion().next().unwrap();
+            assert_eq!(done.result(), 10);
+            let id = cqueue::buffer_select(done.flags()).unwrap();
+            assert_eq!(buffers.get(id, 10), [n; 10]);
+            used[id as usize] += 1;
+            buffers.put(id);
+            buffers.publish();
+        }
+        assert_eq!(used, [10; 4]);
+    }
+
+    #[test]
+    fn running_out_of_buffers_is_reported() {
+        let mut ring = IoUring::new(8).unwrap();
+        // SAFETY: as above.
+        let mut buffers = unsafe { BufferRing::register(&ring, 0, 1, 64) }.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(receiver.local_addr().unwrap()).unwrap();
+        let mut receive = || {
+            sender.send(b"x").unwrap();
+            let entry = opcode::Recv::new(Fd(receiver.as_raw_fd()), std::ptr::null_mut(), 64)
+                .buf_group(0)
+                .build()
+                .flags(io_uring::squeue::Flags::BUFFER_SELECT);
+            // SAFETY: as above.
+            unsafe { ring.submission().push(&entry) }.unwrap();
+            ring.submit_and_wait(1).unwrap();
+            ring.completion().next().unwrap().result()
+        };
+        assert_eq!(receive(), 1);
+        assert_eq!(receive(), -libc::ENOBUFS);
+        buffers.put(0);
+        buffers.publish();
+        assert_eq!(receive(), 1);
     }
 }

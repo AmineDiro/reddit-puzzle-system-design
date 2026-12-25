@@ -2,6 +2,7 @@
 *
 !Cargo.toml
 !Cargo.lock
+!buffer_ring
 !protocol
 !server
 !client
