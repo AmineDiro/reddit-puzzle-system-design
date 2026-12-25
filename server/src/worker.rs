@@ -673,17 +673,14 @@ impl WorkerCore {
             self.handle_tick(&mut last_tick_sec);
             self.handle_broadcast();
 
-            let mut cqes_processed = 0;
+            // Every completion owns a receive buffer or a TX slot: dropping one
+            // would leak it.
             pending_cqes.clear();
-
-            let mut completion = ring.completion();
-            while let Some(cqe) = completion.next() {
-                cqes_processed += 1;
-                if pending_cqes.len() < u16::MAX as usize {
-                    pending_cqes.push((cqe.user_data(), cqe.result(), cqe.flags()));
-                }
-            }
-            drop(completion);
+            pending_cqes.extend(
+                ring.completion()
+                    .map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())),
+            );
+            let cqes_processed = pending_cqes.len() as u64;
             self.stats.cqes.add(cqes_processed);
             self.stats.cqes_per_wakeup_max.raise_to(cqes_processed);
 
