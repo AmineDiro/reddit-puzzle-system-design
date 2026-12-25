@@ -45,7 +45,12 @@ impl Default for TransportState {
 }
 
 impl TransportState {
+    /// Uses the certificate that `main` created in the working directory.
     pub fn new() -> Self {
+        Self::with_certificate("cert.crt", "key.key")
+    }
+
+    fn with_certificate(cert: &str, key: &str) -> Self {
         let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
 
         // Load WebTransport configurations
@@ -66,9 +71,8 @@ impl TransportState {
         // Required for WebTransport / Datagrams
         config.enable_dgram(true, QUIC_DGRAM_QUEUE_LEN, QUIC_DGRAM_QUEUE_LEN);
 
-        // NOTE: certs created in main.rs
-        config.load_cert_chain_from_pem_file("cert.crt").unwrap();
-        config.load_priv_key_from_pem_file("key.key").unwrap();
+        config.load_cert_chain_from_pem_file(cert).unwrap();
+        config.load_priv_key_from_pem_file(key).unwrap();
 
         let free_user_ids: Vec<u32> = (0..MAX_CONNECTIONS_PER_WORKER as u32).collect();
 
@@ -246,5 +250,104 @@ impl TransportState {
         }
 
         self.free_user_ids.extend(freed_ids);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::const_settings::BROADCAST_CHUNK_SIZE;
+
+    fn addr(last: u8, port: u16) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, last], port))
+    }
+
+    fn server() -> TransportState {
+        let dir = std::env::temp_dir().join(format!("canvas-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.crt"), dir.join("key.key"));
+        // Tests run in parallel: write the pair only once.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            std::fs::write(&cert, pair.cert.pem()).unwrap();
+            std::fs::write(&key, pair.key_pair.serialize_pem()).unwrap();
+        });
+        TransportState::with_certificate(cert.to_str().unwrap(), key.to_str().unwrap())
+    }
+
+    /// Complete a handshake in memory with a client using `cid_len`-byte ids.
+    fn connect(server: &mut TransportState, port: u16, cid_len: usize) -> Connection {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        config
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        config.verify_peer(false);
+        config.enable_dgram(true, 100, 100);
+        let scid = vec![port as u8; cid_len];
+        let scid = quiche::ConnectionId::from_ref(&scid);
+        let (client, server_addr) = (addr(1, port), addr(2, 4433));
+        let mut conn = quiche::connect(None, &scid, client, server_addr, &mut config).unwrap();
+        for _ in 0..10 {
+            exchange(server, &mut conn, client, server_addr);
+        }
+        assert!(conn.is_established());
+        conn
+    }
+
+    fn exchange(
+        server: &mut TransportState,
+        conn: &mut Connection,
+        client: SocketAddr,
+        server_addr: SocketAddr,
+    ) {
+        let mut buf = [0; 1500];
+        while let Ok((len, _)) = conn.send(&mut buf) {
+            server.handle_incoming(&mut buf[..len], client, server_addr);
+        }
+        for (_, peer, _) in server.connections.values_mut() {
+            while let Ok((len, info)) = peer.send(&mut buf) {
+                if info.to == client {
+                    let info = RecvInfo {
+                        from: server_addr,
+                        to: client,
+                    };
+                    let _ = conn.recv(&mut buf[..len], info);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broadcast_chunks_fit_into_a_datagram() {
+        let mut server = server();
+        let mut client = connect(&mut server, 1000, quiche::MAX_CONN_ID_LEN);
+        let chunk = [9; BROADCAST_CHUNK_SIZE];
+        for (_, conn, _) in server.connections.values_mut() {
+            assert_eq!(conn.dgram_send(&chunk), Ok(()));
+        }
+        exchange(&mut server, &mut client, addr(1, 1000), addr(2, 4433));
+        let mut buf = [0; 1500];
+        assert_eq!(client.dgram_recv(&mut buf), Ok(BROADCAST_CHUNK_SIZE));
+    }
+
+    #[test]
+    fn closed_connections_free_their_id() {
+        let mut server = server();
+        let mut client = connect(&mut server, 1000, 8);
+        let free = server.free_user_ids.len();
+        client.close(true, 0, b"").unwrap();
+        exchange(&mut server, &mut client, addr(1, 1000), addr(2, 4433));
+        // The server drains before it forgets the connection.
+        for (_, conn, _) in server.connections.values_mut() {
+            assert!(conn.is_draining());
+            std::thread::sleep(conn.timeout().unwrap());
+            conn.on_timeout();
+        }
+        let mut forgotten = Vec::new();
+        server.cleanup_connections(|id| forgotten.push(id));
+        assert_eq!(forgotten.len(), 1);
+        assert_eq!(server.free_user_ids.len(), free + 1);
+        assert!(server.connections.is_empty() && server.cid_map.is_empty());
     }
 }

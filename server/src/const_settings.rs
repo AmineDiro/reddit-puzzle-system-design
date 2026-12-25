@@ -76,9 +76,12 @@ const EST_INCOMING_BUF_USAGE: usize =
 /// Maximum chunk size when broadcasting canvas data to clients.
 ///
 /// Heuristic: must fit in one UDP packet after all headers.
-///   Ethernet MTU (1500) - IP(20) - UDP(8) - QUIC overhead(~40) ≈ 1432
-///   We use 1200 conservatively to handle path MTU < 1500 and IPv6 headers.
-pub const BROADCAST_CHUNK_SIZE: usize = 1200;
+///   quiche sends UDP payloads of at most 1200 bytes, the size every QUIC path
+///   supports, and rejects datagrams that do not fit in one. Headers and the
+///   AEAD tag take up to 45 bytes with the longest connection id.
+///   A multiple of both entry sizes, so that no entry is split: 5 bytes in a
+///   diff and 2 bytes in an RLE run.
+pub const BROADCAST_CHUNK_SIZE: usize = 1150;
 
 /// How often the master publishes a new canvas snapshot (milliseconds).
 pub const BROADCAST_INTERVAL_MS: u64 = 100;
