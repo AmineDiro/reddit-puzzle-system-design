@@ -16,7 +16,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::Instant;
 
 pub struct TxItem {
     pub buf: [u8; DGRAM_MAX_SEND_SIZE],
@@ -463,9 +463,10 @@ impl WorkerCore {
 
         // Throttle to every CONN_TIMEOUT_THROTTLE_MS to save massive CPU overhead on 40k+ connections
         if now_ms - *last_timeout_ms >= CONN_TIMEOUT_THROTTLE_MS {
+            let now = Instant::now();
             let mut established = 0;
             for (slot, session) in self.transport.connections.iter_mut() {
-                if session.conn.timeout() == Some(Duration::ZERO) {
+                if session.conn.timeout_instant().is_some_and(|at| at <= now) {
                     session.conn.on_timeout();
                     self.expired.push(slot);
                 }
@@ -614,7 +615,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::Duration;
 
     #[test]
     fn waiting_without_io_is_bounded() {
