@@ -18,13 +18,15 @@ impl AtomicTime {
     pub fn init(&self) {
         self.time_ms.store(now_ms_system(), Ordering::Relaxed);
 
-        thread::spawn(|| {
+        let updater = thread::Builder::new().name("clock".into());
+        let spawned = updater.spawn(|| {
             loop {
                 // 1ms sleep is perfectly fine to avoid VDSO hit on main worker loops
                 thread::sleep(std::time::Duration::from_millis(1));
                 CLOCK.time_ms.store(now_ms_system(), Ordering::Relaxed);
             }
         });
+        spawned.expect("Failed to spawn clock thread");
     }
 
     #[inline(always)]

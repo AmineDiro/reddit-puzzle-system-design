@@ -111,10 +111,12 @@ fn main() {
 
     // Spawn Workers
     let mut handles = Vec::new();
-    for (worker, core_id) in workers {
-        handles.push(std::thread::spawn(move || {
-            worker.run(core_id);
-        }));
+    for (i, (worker, core_id)) in workers.into_iter().enumerate() {
+        let handle = std::thread::Builder::new()
+            .name(format!("worker-{i}"))
+            .spawn(move || worker.run(core_id))
+            .expect("Failed to spawn worker");
+        handles.push(handle);
     }
 
     //  Run Master on main thread
