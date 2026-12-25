@@ -240,6 +240,8 @@ def analyze(run_dir, config):
     if (metrics.get("server_busiest_worker") or 0) > 0.95:
         problems.append("a server worker is saturated")
     for log in run_dir.glob("*.log"):
-        if "panicked" in log.read_text(errors="replace"):
+        text = log.read_text(errors="replace")
+        # Old servers panic with EINTR when they are stopped, after the window.
+        if text.count("panicked") > text.count('kind: Interrupted'):
             problems.append(f"panic in {log.name}")
     return metrics, problems

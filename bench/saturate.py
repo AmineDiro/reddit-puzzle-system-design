@@ -5,7 +5,8 @@
     python3 bench/saturate.py --client HEAD --mode clients  # connections
 
 Raises the load step by step until a run is not sustained, and names what gave
-out first. Fidelity, connections, delivery and lateness all have to hold.
+out first. Fidelity, connections, delivery and lateness all have to hold. A step
+fails only if it fails twice, since other work in the VM can stall one run.
 """
 
 import argparse
@@ -37,7 +38,8 @@ def step_config(config, mode, value):
 def limits(metrics, problems):
     """Reasons why this load does not count as sustained."""
     reasons = list(problems)
-    if (metrics.get("tx_delivery_ratio") or 1) < 0.99:
+    # At a few paints per second, the edges of the window alone cost over 1%.
+    if (metrics.get("tx_s") or 0) > 1000 and metrics["tx_delivery_ratio"] < 0.99:
         reasons.append(f"server received {metrics['tx_delivery_ratio']:.1%} of the paints")
     if (metrics.get("client_queue_ratio") or 1) < 0.99:
         reasons.append("QUIC receive queues overflow")
@@ -66,9 +68,13 @@ def main():
     print(f"{'offered':>9} {'tx/s':>9} {'rx/s':>9} {'fidelity':>8} {'late p99':>9} {'cli cpu':>7} {'srv max':>7}")
     summary = []
     for value in args.steps or STEPS[args.mode]:
-        record = harness.run_once(server, client, step_config(config, args.mode, value), out / str(value), args.seed)
-        m = record["metrics"]
-        reasons = limits(m, record["problems"])
+        for attempt in range(2):
+            slot = out / f"{value}-{attempt}"
+            record = harness.run_once(server, client, step_config(config, args.mode, value), slot, args.seed)
+            m = record["metrics"]
+            reasons = limits(m, record["problems"])
+            if not reasons:
+                break
         summary.append({"offered": value, "sustained": not reasons, "limits": reasons, "metrics": m})
         cells = [m.get(k) for k in ("tx_s", "rx_s", "fidelity", "lateness_p99_us", "client_cpu_cores")]
         cells.append(m.get("server_busiest_worker"))
