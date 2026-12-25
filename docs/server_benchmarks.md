@@ -48,8 +48,8 @@ Change against the previous commit. A minus is good.
 Number 6 also cut the time until 99% of paints are visible from 300 ms to 138 ms.
 
 Number 8 does help when nobody paints: 10,000 idle clients cost 0.012 CPUs
-instead of 0.028. That is too little for the extra code. To bring it back,
-revert `12b1423`.
+instead of 0.028. That is too little for the extra code. The code
+is in `c7f0443`.
 
 ## The price of simple code
 
