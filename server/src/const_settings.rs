@@ -140,8 +140,7 @@ pub const IO_URING_SQ_DEPTH: u32 = {
 };
 
 /// Longest a worker sleeps without I/O (milliseconds). Bounds how late
-/// broadcasts and cooldown ticks run on a quiet worker. QUIC timers wake it
-/// earlier when one is due.
+/// broadcasts, cooldown ticks and QUIC timeouts run on a quiet worker.
 pub const WORKER_MAX_WAIT_MS: u32 = 10;
 
 /// Buffer Group ID for io_uring provided buffers.
@@ -230,6 +229,14 @@ pub const QUIC_INITIAL_MAX_STREAMS_UNI: u64 = 100;
 ///   client cannot keep up, the overflow is dropped, the client sees the gap
 ///   and asks for a snapshot.
 pub const QUIC_DGRAM_QUEUE_LEN: usize = 1000;
+
+// ---------------------------------------------------------------------------
+// Connection Maintenance
+// ---------------------------------------------------------------------------
+
+/// Minimum interval (ms) between connection timeout sweeps to avoid
+/// excessive CPU overhead on large connection counts.
+pub const CONN_TIMEOUT_THROTTLE_MS: u128 = 20;
 
 // =============================================================================
 // MEMORY BUDGET PER WORKER  (compile-time computed, for documentation)

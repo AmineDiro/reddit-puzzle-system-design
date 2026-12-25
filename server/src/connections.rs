@@ -7,9 +7,7 @@ use crate::cid::Cid;
 use crate::snapshot::SnapshotSender;
 use quiche::Connection;
 use rustc_hash::FxHashMap;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
-use std::time::Instant;
+use std::collections::VecDeque;
 
 pub struct Session {
     pub conn: Connection,
@@ -18,8 +16,6 @@ pub struct Session {
     pub greeted: bool,
     /// In the ready queue already.
     queued: bool,
-    /// The entry of this session in `deadlines` that counts.
-    deadline: Option<Instant>,
     /// The connection id we chose, and the one the client used before that.
     ids: [Cid; 2],
 }
@@ -32,12 +28,7 @@ pub struct Connections {
     by_id: FxHashMap<Cid, u32>,
     /// Connections that may have packets to send, each at most once.
     ready: VecDeque<u32>,
-    /// When to look at which connection. Entries are not removed when a timer
-    /// moves: a later timer is noticed when the old entry comes up.
-    deadlines: BinaryHeap<Reverse<(Instant, u32)>>,
     capacity: usize,
-    /// Connections that completed the handshake. Set together with `greeted`.
-    pub established: usize,
 }
 
 impl Connections {
@@ -46,10 +37,8 @@ impl Connections {
             slots: Vec::with_capacity(capacity),
             free: Vec::new(),
             ready: VecDeque::with_capacity(capacity),
-            deadlines: BinaryHeap::with_capacity(capacity),
             by_id: FxHashMap::with_capacity_and_hasher(2 * capacity, Default::default()),
             capacity,
-            established: 0,
         }
     }
 
@@ -76,7 +65,6 @@ impl Connections {
             snapshot: SnapshotSender::default(),
             greeted: false,
             queued: false,
-            deadline: None,
             ids,
         }));
         let slot = match self.free.pop() {
@@ -155,61 +143,6 @@ impl Connections {
         }
     }
 
-    /// Note when the timer of a connection fires. Call this after sending: all
-    /// other events make a connection send first.
-    #[inline]
-    pub fn schedule(&mut self, slot: u32) {
-        let Some(session) = self.get_mut(slot) else {
-            return;
-        };
-        let at = match session.conn.timeout_instant() {
-            Some(at) => at,
-            // Its first packet was garbage: remove it in the next pass.
-            None if session.conn.is_closed() => Instant::now(),
-            None => return,
-        };
-        if session.deadline.is_none_or(|current| at < current) {
-            session.deadline = Some(at);
-            self.deadlines.push(Reverse((at, slot)));
-        }
-    }
-
-    /// The earliest time a timer may fire.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.deadlines.peek().map(|Reverse((at, _))| *at)
-    }
-
-    /// Handle the timers due at `now`. Connections that are over are removed,
-    /// telling `forget` about each one. Returns how many entries came up.
-    pub fn fire_timers(&mut self, now: Instant, mut forget: impl FnMut(u32)) -> u64 {
-        let mut visits = 0;
-        while let Some(&Reverse((at, slot))) = self.deadlines.peek()
-            && at <= now
-        {
-            self.deadlines.pop();
-            visits += 1;
-            let Some(session) = self.get_mut(slot) else {
-                continue;
-            };
-            if session.deadline != Some(at) {
-                continue; // replaced by an earlier one, or of a former user
-            }
-            session.deadline = None;
-            if session.conn.timeout_instant().is_some_and(|at| at > now) {
-                self.schedule(slot); // it moved
-                continue;
-            }
-            session.conn.on_timeout();
-            if session.conn.is_closed() {
-                forget(slot);
-                self.remove(slot);
-            } else {
-                self.mark_ready(slot);
-            }
-        }
-        visits
-    }
-
     pub fn remove(&mut self, slot: u32) {
         let Some(session) = self.slots.get_mut(slot as usize).and_then(Option::take) else {
             return;
@@ -220,8 +153,17 @@ impl Connections {
                 self.by_id.remove(&id);
             }
         }
-        self.established -= session.greeted as usize;
         self.free.push(slot);
+    }
+
+    /// Remove closed connections, telling `forget` about each one.
+    pub fn remove_closed(&mut self, mut forget: impl FnMut(u32)) {
+        for slot in 0..self.slots.len() as u32 {
+            if self.get_mut(slot).is_some_and(|s| s.conn.is_closed()) {
+                forget(slot);
+                self.remove(slot);
+            }
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::const_settings::{
-    DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN,
-    PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP,
-    TX_CAPACITY, WORKER_MAX_WAIT_MS,
+    CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS,
+    IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE,
+    TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY, WORKER_MAX_WAIT_MS,
 };
 use crate::master::PixelWrite;
 use crate::paint::{Outcome, PaintGate};
@@ -17,7 +17,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct TxItem {
     pub buf: [u8; DGRAM_MAX_SEND_SIZE],
@@ -39,6 +39,8 @@ pub struct WorkerCore {
     tx_items: Box<[TxItem]>,
     tx_free_indices: Vec<usize>,
     msghdr: Box<libc::msghdr>,
+    /// Connections whose timer fired; empty between turns.
+    expired: Vec<u32>,
     last_broadcast_ms: Option<u64>,
     stats: Arc<WorkerStats>,
 }
@@ -148,10 +150,10 @@ fn count_enqueue(stats: &WorkerStats, result: quiche::Result<()>) {
 }
 
 /// Submit pending entries and sleep until a completion arrives, but no longer
-/// than `max_wait`. Returns the number of entries submitted.
+/// than `WORKER_MAX_WAIT_MS`. Returns the number of entries submitted.
 #[cfg(target_os = "linux")]
-fn submit_and_wait(ring: &IoUring, max_wait: Duration) -> usize {
-    let timeout = types::Timespec::from(max_wait);
+fn submit_and_wait(ring: &IoUring) -> usize {
+    let timeout = types::Timespec::new().nsec(WORKER_MAX_WAIT_MS * 1_000_000);
     let args = types::SubmitArgs::new().timespec(&timeout);
     match ring.submitter().submit_with_args(1, &args) {
         Ok(submitted) => submitted,
@@ -205,6 +207,7 @@ impl WorkerCore {
                 msghdr.msg_controllen = MSG_CONTROL_LEN as _; // Enough for IP_PKTINFO
                 msghdr
             }),
+            expired: Vec::new(),
             last_broadcast_ms: None,
             stats,
         }
@@ -454,31 +457,42 @@ impl WorkerCore {
                     }
                 }
             }
-            self.transport.connections.schedule(slot);
         }
         sqes_added
     }
 
     #[cfg(target_os = "linux")]
-    fn fire_timers(&mut self) {
-        let gate = &mut self.gate;
-        let connections = &mut self.transport.connections;
-        let visits = connections.fire_timers(Instant::now(), |id| gate.forget(id));
-        self.stats.timeout_visits.add(visits);
-        self.stats.established.set(connections.established as u64);
-        self.stats.connections.set(connections.len() as u64);
-        self.stats
-            .datagrams_malformed
-            .set(self.transport.malformed_datagrams);
-    }
+    fn maintain_connections(&mut self, last_timeout_ms: &mut u128) {
+        let now_ms = crate::time::CLOCK.now_ms() as u128;
 
-    /// How long to sleep if nothing arrives.
-    #[cfg(target_os = "linux")]
-    fn max_wait(&self) -> Duration {
-        let limit = Duration::from_millis(WORKER_MAX_WAIT_MS as u64);
-        match self.transport.connections.next_deadline() {
-            Some(at) => limit.min(at.saturating_duration_since(Instant::now())),
-            None => limit,
+        // Throttle to every CONN_TIMEOUT_THROTTLE_MS to save massive CPU overhead on 40k+ connections
+        if now_ms - *last_timeout_ms >= CONN_TIMEOUT_THROTTLE_MS {
+            let mut established = 0;
+            for (slot, session) in self.transport.connections.iter_mut() {
+                self.stats.timeout_visits.inc();
+                if session.conn.timeout() == Some(Duration::ZERO) {
+                    session.conn.on_timeout();
+                    self.expired.push(slot);
+                }
+                established += session.conn.is_established() as u64;
+            }
+            for slot in self.expired.drain(..) {
+                self.transport.connections.mark_ready(slot);
+            }
+            self.stats.established.set(established);
+
+            let gate = &mut self.gate;
+            self.transport
+                .connections
+                .remove_closed(|id| gate.forget(id));
+            self.stats
+                .connections
+                .set(self.transport.connections.len() as u64);
+            self.stats
+                .datagrams_malformed
+                .set(self.transport.malformed_datagrams);
+
+            *last_timeout_ms = now_ms;
         }
     }
 
@@ -534,13 +548,14 @@ impl WorkerCore {
         io.ring.submit().unwrap();
 
         let mut last_tick_sec = crate::time::CLOCK.now_sec();
+        let mut last_timeout_ms = crate::time::CLOCK.now_ms() as u128;
 
         // Allocate once outside the loop — avoids a ~1 MB stack frame (Box::new
         // builds the array on the stack before moving it to the heap) every tick.
         let mut pending_cqes: Vec<(u64, i32, u32)> = Vec::with_capacity(u16::MAX as usize);
 
         loop {
-            let submitted = submit_and_wait(&io.ring, self.max_wait());
+            let submitted = submit_and_wait(&io.ring);
             self.stats.wakeups.inc();
             self.stats.sqes_submitted.add(submitted as u64);
 
@@ -562,8 +577,6 @@ impl WorkerCore {
 
             self.process_pending_cqes(&mut io, fd_types, &pending_cqes);
 
-            self.fire_timers();
-
             // orer important here.
             // we first broadcast to all *established* connections, then we flush the pending sqes.
             // new connections accepted (but not yet established) will not receive the broadcast.
@@ -573,6 +586,8 @@ impl WorkerCore {
             if cqes_processed > 0 || sqes_added > 0 {
                 io.ring.submission().sync(); // Wake up kernel if SQEs pending
             }
+
+            self.maintain_connections(&mut last_timeout_ms);
         }
     }
 }
@@ -612,17 +627,17 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn waiting_without_io_is_bounded() {
         let ring = IoUring::new(8).unwrap();
         let start = Instant::now();
         for _ in 0..5 {
-            assert_eq!(submit_and_wait(&ring, Duration::from_millis(10)), 0);
+            assert_eq!(submit_and_wait(&ring), 0);
         }
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(50));
+        assert!(elapsed >= Duration::from_millis(5 * WORKER_MAX_WAIT_MS as u64));
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
-        assert_eq!(submit_and_wait(&ring, Duration::ZERO), 0); // a due timer
     }
 }
