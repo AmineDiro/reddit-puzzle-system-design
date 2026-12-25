@@ -2,9 +2,18 @@
 
 This page lists what we changed in the server and what each change did.
 
-**Result: FINAL_RESULT**
+**Result: for the same traffic, the server needs 60% less CPU, sends 70% fewer
+bytes and uses 41% less memory than the version with all bugs fixed.**
 
-TOTAL_TABLE
+Baseline (`28b09da`) against the final version (`9b4d142`), 3 runs each:
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| CPU per update delivered to a client | 0.290 us | 0.116 us | -60% |
+| Bytes per update delivered to a client | 15.5 | 4.66 | -70% |
+| CPU cores used by the 2 workers | 1.41 | 0.58 | -59% |
+| Memory | 1,098 MB | 646 MB | -41% |
+| 99% of paints are visible within | 300 ms | 125 ms | -58% |
 
 ## How we measured
 
@@ -42,9 +51,29 @@ Number 8 does help when nobody paints: 10,000 idle clients cost 0.012 CPUs
 instead of 0.028. That is too little for the extra code. To bring it back,
 revert `12b1423`.
 
+## The price of simple code
+
+We removed the changes without a gain and compared before (`9c47eec`) and after
+(`9b4d142`), 3 runs each. CPU per update rose by 2.6%, from 0.113 to 0.116 us.
+Memory fell by 6%. We accept that: the code is shorter and has less `unsafe`.
+
+Later, `4bee13e` removed counters that nothing reads. It was not measured on its
+own.
+
 ## Broadcast interval
 
-INTERVAL_TABLE
+How often clients get updates is the strongest setting. 2 runs each:
+
+| Interval | CPU per update | Bytes per update | Half of the paints visible within | 99% within |
+|---:|---:|---:|---:|---:|
+| 50 ms | 0.228 us | 5.34 | 50 ms | 100 ms |
+| 100 ms (default) | 0.114 us | 4.67 | 75 ms | 138 ms |
+| 200 ms | 0.059 us | 4.34 | 125 ms | 300 ms |
+| 500 ms | 0.028 us | 4.15 | 300 ms | 750 ms |
+| 750 ms | 0.028 us | 5.39 | 500 ms | 1,000 ms |
+
+Twice the interval costs half the CPU, up to 500 ms. Beyond that there is no
+gain, and bytes go up again. We did not look into why.
 
 ## Fixes
 

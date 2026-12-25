@@ -90,7 +90,13 @@ After these measurements we took out everything without a clear gain, and all
 code that used the Quinn library. The message format also changed. We compared
 the client before and after this clean-up, against the same server, 3 runs each:
 
-SIMPLE_TABLE
+| Workload | CPU per datagram | Memory |
+|---|---:|---:|
+| Many clients | 4.27 to 4.24 us (-0.7%, no change) | 421 to 396 MB (-6%) |
+| Many paints | 3.82 to 3.96 us (+3.6%, runs overlap) | 57 to 56 MB (-2.5%) |
+
+These numbers cannot be compared with the table above: the server is a newer one
+and the machine was quieter.
 
 ## Run it again
 
