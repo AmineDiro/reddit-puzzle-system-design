@@ -40,6 +40,8 @@ impl Counter {
 pub struct LoadMetrics {
     /// Established connections right now.
     pub active: Counter,
+    /// Of those, the ones that decode what they receive.
+    pub validated_active: Counter,
     pub failed: Counter,
     pub connected_total: Counter,
     /// Established connections lost without the client asking for it.
@@ -56,7 +58,7 @@ pub struct LoadMetrics {
     pub lateness: [Counter; LATENESS_BOUNDS_US.len() + 1],
     pub rx_datagrams: Counter,
     pub rx_bytes: Counter,
-    /// Pixel updates received inside delta datagrams.
+    /// Pixel updates received by validating clients.
     pub rx_updates: Counter,
     /// Own paints seen in a broadcast, by paint-to-visible latency.
     pub latency: [Counter; LATENCY_BOUNDS_MS.len() + 1],
@@ -86,6 +88,7 @@ impl LoadMetrics {
     fn counters(&self) -> impl Iterator<Item = &Counter> {
         [
             &self.active,
+            &self.validated_active,
             &self.failed,
             &self.connected_total,
             &self.dropped_total,
@@ -120,7 +123,7 @@ impl LoadMetrics {
             "timestamp,active,failed,tx_pixels,tx_pps,rx_dgram_s,rx_mbps,\
              connected_total,dropped_total,rx_datagrams,rx_bytes,rx_updates,paints_unseen,\
              timestamp_ms,scheduled,missed,enqueue_errors,\
-             sampled_quic_datagrams,sampled_read_datagrams",
+             sampled_quic_datagrams,sampled_read_datagrams,validated_active",
         );
         for bound in LATENCY_BOUNDS_MS {
             header.push_str(&format!(",latency_le_{bound}ms"));
@@ -146,7 +149,7 @@ impl LoadMetrics {
             .unwrap_or_default()
             .as_millis();
         let mut row = format!(
-            "{},{},{},{},{},{},{:.3},{},{},{},{},{},{},{timestamp},{},{},{},{},{}",
+            "{},{},{},{},{},{},{:.3},{},{},{},{},{},{},{timestamp},{},{},{},{},{},{}",
             timestamp / 1000,
             self.active.get(),
             self.failed.get(),
@@ -165,6 +168,7 @@ impl LoadMetrics {
             self.enqueue_errors.get(),
             self.sampled_quic_datagrams.get(),
             self.sampled_read_datagrams.get(),
+            self.validated_active.get(),
         );
         for bucket in self.latency.iter().chain(&self.lateness) {
             row.push_str(&format!(",{}", bucket.get()));

@@ -53,6 +53,11 @@ struct Args {
     /// then reconnect. 0 disables churn.
     #[arg(long, default_value_t = 0)]
     churn_lifetime_ms: u64,
+    /// Clients that decode every broadcast, to measure updates and
+    /// paint-to-visible latency. The others only count datagrams and bytes,
+    /// after full QUIC processing.
+    #[arg(long, default_value_t = 256)]
+    validate_clients: usize,
     #[command(flatten)]
     workload: WorkloadArgs,
     #[command(flatten)]
@@ -85,14 +90,17 @@ async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
     let metrics = &shared.metrics;
     let mut workload = Workload::new(args.workload, args.seed, &args.id, client);
     let mut random = workload.connection_stream();
+    let sampled = client < QUEUE_SAMPLE_CLIENTS;
+    let validated = client < args.validate_clients;
     sleep(workload.random_ms(0, args.max_conn_jitter)).await;
 
     // Kept across reconnects: a returning user is still in the same cycle.
     let first_paint = workload
         .first_wait(unix_ms())
         .map(|wait| shared.paint_after.max(Instant::now()) + wait);
-    let (id, pending) = shared.tx.register(workload, Schedule::new(first_paint));
-    let sampled = client < QUEUE_SAMPLE_CLIENTS;
+    let (id, pending) = shared
+        .tx
+        .register(workload, Schedule::new(first_paint), validated);
 
     loop {
         let connected = match endpoint.connect(shared.addr, "localhost") {
@@ -103,8 +111,9 @@ async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
             Some(conn) => {
                 metrics.connected_total.add(1);
                 metrics.active.add(1);
+                metrics.validated_active.add(validated as u64);
                 shared.tx.connected(id, conn.clone());
-                let session = receive(&conn, &shared, &pending, sampled);
+                let session = receive(&conn, &shared, validated.then_some(&*pending), sampled);
                 let expired = if args.churn_lifetime_ms > 0 {
                     let lifetime = random.random_ms(1, 2 * args.churn_lifetime_ms);
                     timeout(lifetime, session).await.is_err()
@@ -114,6 +123,7 @@ async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
                 };
                 shared.tx.disconnected(id);
                 metrics.active.sub(1);
+                metrics.validated_active.sub(validated as u64);
                 if expired {
                     conn.close(0u32.into(), b"");
                 } else {
@@ -135,8 +145,14 @@ async fn simulate_user(endpoint: Endpoint, shared: Arc<Shared>, client: usize) {
     }
 }
 
-/// Read datagrams until the connection is lost.
-async fn receive(conn: &Connection, shared: &Shared, pending: &PendingPaint, sampled: bool) {
+/// Read datagrams until the connection is lost, decoding them only if this
+/// client validates.
+async fn receive(
+    conn: &Connection,
+    shared: &Shared,
+    validate: Option<&PendingPaint>,
+    sampled: bool,
+) {
     let metrics = &shared.metrics;
     let mut quic_datagrams = 0;
     while let Ok(datagram) = conn.read_datagram().await {
@@ -148,6 +164,7 @@ async fn receive(conn: &Connection, shared: &Shared, pending: &PendingPaint, sam
             metrics.sampled_read_datagrams.add(1);
             quic_datagrams = total;
         }
+        let Some(pending) = validate else { continue };
         if let Some(mut entries) = wire::delta_entries(&datagram) {
             metrics.rx_updates.add((datagram.len() / 5) as u64);
             if !pending.is_none() && entries.any(|entry| pending.matches(entry)) {

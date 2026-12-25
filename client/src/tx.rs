@@ -73,6 +73,8 @@ struct Painter {
     workload: Workload,
     schedule: Schedule,
     pending: Arc<PendingPaint>,
+    /// Whether anyone looks for this user's paints in the broadcasts.
+    validated: bool,
 }
 
 #[derive(Default)]
@@ -106,7 +108,12 @@ impl TxScheduler {
     }
 
     /// Add a user, offline for now. Returns its id and its pending paint.
-    pub fn register(&self, workload: Workload, schedule: Schedule) -> (usize, Arc<PendingPaint>) {
+    pub fn register(
+        &self,
+        workload: Workload,
+        schedule: Schedule,
+        validated: bool,
+    ) -> (usize, Arc<PendingPaint>) {
         let mut state = self.state.lock().unwrap();
         let pending = Arc::new(PendingPaint::default());
         state.painters.push(Painter {
@@ -114,6 +121,7 @@ impl TxScheduler {
             workload,
             schedule,
             pending: pending.clone(),
+            validated,
         });
         (state.painters.len() - 1, pending)
     }
@@ -203,7 +211,7 @@ impl TxScheduler {
         }
         metrics.tx_pixels.add(1);
         let index = wire::pixel_index(pixel);
-        if painter.pending.track(index, pixel.2, self.now_us()) {
+        if painter.validated && painter.pending.track(index, pixel.2, self.now_us()) {
             metrics.paints_unseen.add(1);
         }
     }

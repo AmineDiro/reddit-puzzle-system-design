@@ -175,7 +175,11 @@ def analyze(run_dir, config):
             "fidelity": ratio(c.get("tx_pixels"), c.get("scheduled")),
             "rx_s": per_sec("rx_datagrams"),
             "rx_mbytes_s": ratio(per_sec("rx_bytes"), 1e6),
-            "updates_s": per_sec("rx_updates"),
+            # Only validating clients decode updates: scale to all of them.
+            "updates_s": ratio(
+                (per_sec("rx_updates") or 0) * c_mean["active"],
+                c_mean.get("validated_active", c_mean["active"]),
+            ),
         }
     )
     for q in (50, 95, 99):
