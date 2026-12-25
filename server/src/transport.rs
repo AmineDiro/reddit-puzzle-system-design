@@ -32,6 +32,9 @@ pub struct TransportState {
 
     /// Scratch space for parsing pixel datagrams to avoid per-packet allocations.
     pub pixels_scratch: Vec<PixelDatagram>,
+
+    /// Datagrams received that are not a paint request.
+    pub malformed_datagrams: u64,
 }
 
 impl Default for TransportState {
@@ -78,6 +81,7 @@ impl TransportState {
             free_user_ids,
             config,
             pixels_scratch: Vec::with_capacity(128), // Plenty for any single QUIC packet
+            malformed_datagrams: 0,
         }
     }
 
@@ -155,7 +159,11 @@ impl TransportState {
         }
     }
 
-    fn process_datagrams_internal(conn: &mut Connection, scratch: &mut Vec<PixelDatagram>) {
+    fn process_datagrams_internal(
+        conn: &mut Connection,
+        scratch: &mut Vec<PixelDatagram>,
+        malformed: &mut u64,
+    ) {
         scratch.clear();
         if !conn.is_established() {
             return;
@@ -170,6 +178,7 @@ impl TransportState {
                     color: dgram_buf[4],
                 });
             } else {
+                *malformed += 1;
                 #[cfg(feature = "debug-logs")]
                 println!(
                     "Received datagram of incorrect size: {} (expected {})",
@@ -201,7 +210,7 @@ impl TransportState {
         };
         let _ = conn.recv(buf, recv_info);
 
-        Self::process_datagrams_internal(conn, scratch);
+        Self::process_datagrams_internal(conn, scratch, &mut self.malformed_datagrams);
 
         if scratch.is_empty() {
             None

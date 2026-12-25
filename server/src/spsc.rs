@@ -52,6 +52,17 @@ impl<T> SpscRingBuffer<T> {
         Ok(())
     }
 
+    /// Number of queued items. Approximate when read by a third thread.
+    pub fn len(&self) -> usize {
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        tail.wrapping_sub(head).min(SPSC_CAPACITY)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     #[inline(always)]
     pub fn pop(&self) -> Option<T> {
         let current_head = self.head.0.load(Ordering::Relaxed);

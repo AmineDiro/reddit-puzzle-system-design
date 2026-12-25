@@ -1,13 +1,14 @@
 use crate::canvas::{CanvasBuffer, CompressedBuffer};
 use crate::const_settings::{
-    BROADCAST_CHUNK_SIZE, CONN_TIMEOUT_THROTTLE_MS, DGRAM_MAX_SEND_SIZE,
-    DIFF_BUFFER_INITIAL_CAPACITY, FULL_BROADCAST_INTERVAL, IO_URING_BGID, IO_URING_NUM_BUFFERS,
-    IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE,
-    TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY,
+    BROADCAST_CHUNK_SIZE, CANVAS_HEIGHT, CANVAS_WIDTH, CONN_TIMEOUT_THROTTLE_MS,
+    DGRAM_MAX_SEND_SIZE, DIFF_BUFFER_INITIAL_CAPACITY, DIFF_ENTRY_SIZE, FULL_BROADCAST_INTERVAL,
+    IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN, PKT_BUF_SIZE,
+    SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP, TX_CAPACITY,
 };
 use crate::cooldown::CooldownArray;
 use crate::master::PixelWrite;
 use crate::spsc::SpscRingBuffer;
+use crate::stats::WorkerStats;
 use crate::timing_wheel::TimingWheel;
 use crate::transport::TransportState;
 #[cfg(target_os = "linux")]
@@ -40,6 +41,8 @@ pub struct WorkerCore {
     local_compressed: Box<CompressedBuffer>,
     broadcast_ticks: u32,
     diff_buffer: Vec<u8>,
+    last_broadcast_ms: Option<u64>,
+    stats: Arc<WorkerStats>,
 }
 
 unsafe impl Send for WorkerCore {}
@@ -121,8 +124,23 @@ impl Framing {
     }
 }
 
+/// Classify the outcome of queueing one datagram on a connection.
+#[cfg(target_os = "linux")]
+fn count_enqueue(stats: &WorkerStats, result: quiche::Result<()>) {
+    match result {
+        Ok(()) => stats.dgram_enqueued.inc(),
+        Err(quiche::Error::Done) => stats.dgram_enqueue_queue_full.inc(),
+        Err(quiche::Error::BufferTooShort) => stats.dgram_enqueue_too_large.inc(),
+        Err(_) => stats.dgram_enqueue_other_error.inc(),
+    }
+}
+
 impl WorkerCore {
-    pub fn new(master_queue: Arc<SpscRingBuffer<PixelWrite>>, port: u16) -> Self {
+    pub fn new(
+        master_queue: Arc<SpscRingBuffer<PixelWrite>>,
+        port: u16,
+        stats: Arc<WorkerStats>,
+    ) -> Self {
         let mut tx_items = Vec::with_capacity(TX_CAPACITY);
         let mut tx_free_indices = Vec::with_capacity(TX_CAPACITY);
         for i in 0..TX_CAPACITY {
@@ -168,6 +186,8 @@ impl WorkerCore {
             },
             broadcast_ticks: 0,
             diff_buffer: Vec::with_capacity(DIFF_BUFFER_INITIAL_CAPACITY),
+            last_broadcast_ms: None,
+            stats,
         }
     }
 
@@ -280,6 +300,14 @@ impl WorkerCore {
         self.last_broadcast_index = current_active;
         self.broadcast_ticks += 1;
 
+        let now_ms = crate::time::CLOCK.now_ms();
+        if let Some(last_ms) = self.last_broadcast_ms.replace(now_ms) {
+            let interval = now_ms.saturating_sub(last_ms);
+            self.stats.broadcast_intervals.inc();
+            self.stats.broadcast_interval_ms_sum.add(interval);
+            self.stats.broadcast_interval_ms_max.raise_to(interval);
+        }
+
         if self.should_broadcast_full() {
             self.broadcast_full_canvas(current_active);
         } else {
@@ -306,6 +334,8 @@ impl WorkerCore {
                 .copy_from_slice(&crate::canvas::COMPRESSED_BUFFER_POOL[active_index].data[..len]);
         }
         self.last_sent_canvas.copy_from_slice(new_canvas);
+        self.stats.full_broadcasts.inc();
+        self.stats.full_broadcast_bytes.add(len as u64);
 
         #[cfg(feature = "debug-logs")]
         println!(
@@ -315,7 +345,7 @@ impl WorkerCore {
 
         for (_, conn, _) in self.transport.connections.values_mut() {
             for chunk in self.local_compressed.data[..len].chunks(BROADCAST_CHUNK_SIZE) {
-                let _ = conn.dgram_send(chunk);
+                count_enqueue(&self.stats, conn.dgram_send(chunk));
             }
         }
     }
@@ -351,6 +381,13 @@ impl WorkerCore {
             return;
         }
 
+        let bytes = self.diff_buffer.len();
+        self.stats.delta_broadcasts.inc();
+        self.stats.delta_broadcast_bytes.add(bytes as u64);
+        self.stats
+            .delta_broadcast_updates
+            .add((bytes / DIFF_ENTRY_SIZE) as u64);
+
         #[cfg(feature = "debug-logs")]
         println!(
             "Worker: broadcasting {} bytes of DIFF data to client",
@@ -359,7 +396,7 @@ impl WorkerCore {
 
         for (_, conn, _) in self.transport.connections.values_mut() {
             for chunk in self.diff_buffer.chunks(BROADCAST_CHUNK_SIZE) {
-                let _ = conn.dgram_send(chunk);
+                count_enqueue(&self.stats, conn.dgram_send(chunk));
             }
         }
     }
@@ -375,20 +412,34 @@ impl WorkerCore {
         let buf = &mut self.buffer_slab[offset..offset + PKT_BUF_SIZE];
 
         let frame = self.framing.parse(buf);
+        self.stats.udp_rx_packets.inc();
+        self.stats.udp_rx_bytes.add(frame.payload.len() as u64);
 
         if let Some((user_id, pixels)) =
             self.transport
                 .handle_incoming(frame.payload, frame.peer_addr, frame.local_addr)
         {
             for p in pixels {
+                self.stats.pixels_received.inc();
                 if !self.cooldown_master.is_on_cooldown(user_id) {
                     self.cooldown_master.set_cooldown(user_id);
                     self.timing_wheel.add_cooldown(user_id);
-                    let _ = self.master_queue.push(PixelWrite {
-                        x: p.x,
-                        y: p.y,
-                        color: p.color,
-                    });
+                    let valid = (p.x as usize) < CANVAS_WIDTH && (p.y as usize) < CANVAS_HEIGHT;
+                    let pushed = self
+                        .master_queue
+                        .push(PixelWrite {
+                            x: p.x,
+                            y: p.y,
+                            color: p.color,
+                        })
+                        .is_ok();
+                    match (valid, pushed) {
+                        (false, _) => self.stats.pixels_rejected_invalid.inc(),
+                        (true, false) => self.stats.spsc_dropped.inc(),
+                        (true, true) => self.stats.pixels_accepted.inc(),
+                    }
+                } else {
+                    self.stats.pixels_rejected_cooldown.inc();
                 }
             }
         }
@@ -406,7 +457,7 @@ impl WorkerCore {
 
         unsafe {
             if ring.submission().push(&replenish_sqe).is_err() {
-                ring.submit().unwrap();
+                self.stats.sqes_submitted.add(ring.submit().unwrap() as u64);
                 ring.submission().push(&replenish_sqe).unwrap();
             }
         }
@@ -432,10 +483,15 @@ impl WorkerCore {
     fn flush_outgoing(&mut self, ring: &mut IoUring, fd_types: types::Fd) -> usize {
         let mut sqes_added = 0;
         for (_, conn, _) in self.transport.connections.values_mut() {
+            self.stats.flush_visits.inc();
+            if self.tx_free_indices.is_empty() {
+                self.stats.tx_pool_exhausted.inc();
+            }
             while let Some(idx) = self.tx_free_indices.pop() {
                 let item = &mut self.tx_items[idx];
                 match conn.send(&mut item.buf) {
                     Ok((len, send_info)) => {
+                        self.stats.send_packets.inc();
                         let dest_addr = match send_info.to {
                             SocketAddr::V4(v4) => v4,
                             _ => {
@@ -463,13 +519,16 @@ impl WorkerCore {
                         unsafe {
                             if ring.submission().push(&send_sqe).is_err() {
                                 // flush the pending items to the Linux kernel, making room for the new job, and then retry pushing it.
-                                ring.submit().unwrap();
+                                self.stats.sqes_submitted.add(ring.submit().unwrap() as u64);
                                 ring.submission().push(&send_sqe).unwrap();
                             }
                         }
+                        self.stats.udp_tx_packets.inc();
+                        self.stats.udp_tx_bytes.add(len as u64);
                         sqes_added += 1;
                     }
                     Err(_e) => {
+                        self.stats.send_done.inc();
                         self.tx_free_indices.push(idx);
                         break;
                     }
@@ -485,11 +544,21 @@ impl WorkerCore {
 
         // Throttle to every CONN_TIMEOUT_THROTTLE_MS to save massive CPU overhead on 40k+ connections
         if now_ms - *last_timeout_ms >= CONN_TIMEOUT_THROTTLE_MS {
+            let mut established = 0;
             for (_, conn, _) in self.transport.connections.values_mut() {
+                self.stats.timeout_visits.inc();
                 conn.on_timeout();
+                established += conn.is_established() as u64;
             }
+            self.stats.established.set(established);
 
             self.transport.cleanup_connections();
+            self.stats
+                .connections
+                .set(self.transport.connections.len() as u64);
+            self.stats
+                .datagrams_malformed
+                .set(self.transport.malformed_datagrams);
 
             *last_timeout_ms = now_ms;
         }
@@ -506,12 +575,20 @@ impl WorkerCore {
             if user_data & 0xFF == TAG_OUTGOING_UDP {
                 let idx = (user_data >> 8) as usize;
                 self.tx_free_indices.push(idx);
+                if result < 0 {
+                    self.stats.tx_errors.inc();
+                }
             } else if user_data == TAG_INCOMING_UDP {
                 // result is the OP specific code
                 // for RecvMsgMulti it is equivalent to the return value of the read(2)
                 if result >= 0 {
                     self.handle_incoming_cqe(ring, flags, fd_types);
                 } else {
+                    if result == -libc::ENOBUFS {
+                        self.stats.rx_buffers_exhausted.inc();
+                    } else {
+                        self.stats.rx_errors.inc();
+                    }
                     #[cfg(feature = "debug-logs")]
                     println!("CQE error in RecvMsgMulti: {}", result);
 
@@ -566,7 +643,9 @@ impl WorkerCore {
         let mut pending_cqes: Vec<(u64, i32, u32)> = Vec::with_capacity(u16::MAX as usize);
 
         loop {
-            ring.submit_and_wait(1).unwrap();
+            let submitted = ring.submit_and_wait(1).unwrap();
+            self.stats.wakeups.inc();
+            self.stats.sqes_submitted.add(submitted as u64);
 
             // NOTE: handle evicting users from cooldown and cleans up current cooldown array
             self.handle_tick(&mut last_tick_sec);
@@ -583,6 +662,8 @@ impl WorkerCore {
                 }
             }
             drop(completion);
+            self.stats.cqes.add(cqes_processed);
+            self.stats.cqes_per_wakeup_max.raise_to(cqes_processed);
 
             self.process_pending_cqes(&mut ring, fd_types, &pending_cqes);
 

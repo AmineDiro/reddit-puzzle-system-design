@@ -2,8 +2,10 @@ use server::canvas::Canvas;
 use server::const_settings::{SERVER_PORT, print_mem_footprint};
 use server::master::{MasterCore, PixelWrite};
 use server::spsc::SpscRingBuffer;
+use server::stats::{self, MasterStats, WorkerStats};
 use server::time::CLOCK;
 use server::worker::WorkerCore;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
@@ -43,6 +45,12 @@ fn main() {
         .and_then(|pos| args.get(pos + 1))
         .and_then(|val| val.parse::<usize>().ok());
 
+    let stats_dir = args
+        .iter()
+        .position(|r| r == "--stats-dir")
+        .and_then(|pos| args.get(pos + 1))
+        .map(PathBuf::from);
+
     create_certificates().expect("Failed to create certificates");
 
     let core_ids = core_affinity::get_core_ids().expect("Failed to get core IDs");
@@ -81,18 +89,29 @@ fn main() {
     let mut worker_queues = Vec::with_capacity(worker_cores.len());
     let mut workers = Vec::with_capacity(worker_cores.len());
 
+    let mut worker_stats = Vec::with_capacity(worker_cores.len());
+
     CLOCK.init();
 
     // Initialize Workers
     for &core_id in &worker_cores {
         let queue = Arc::new(SpscRingBuffer::<PixelWrite>::new());
         worker_queues.push(queue.clone());
-        workers.push((WorkerCore::new(queue, port), core_id));
+        let stats = Arc::new(WorkerStats::default());
+        worker_stats.push((stats.clone(), queue.clone()));
+        workers.push((WorkerCore::new(queue, port, stats), core_id));
     }
 
     // Initialize Master
     let canvas = Canvas::new();
-    let master = MasterCore::new(worker_queues, canvas);
+    let master_stats = Arc::new(MasterStats::default());
+    let master = MasterCore::new(worker_queues, canvas, master_stats.clone());
+
+    // Spawned before the main thread is pinned, so it does not share its core.
+    if let Some(dir) = stats_dir {
+        stats::spawn_exporter(&dir, worker_stats, master_stats)
+            .expect("Failed to start stats exporter");
+    }
 
     // Spawn Workers
     let mut handles = Vec::new();

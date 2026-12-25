@@ -1,6 +1,7 @@
 use crate::canvas::Canvas;
 use crate::const_settings::{BROADCAST_INTERVAL_MS, CANVAS_BUFFER_POOL_MASK, MASTER_BATCH_DRAIN};
 use crate::spsc::SpscRingBuffer;
+use crate::stats::MasterStats;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -82,11 +83,20 @@ pub fn rle_compress(src: &[u8], dst: &mut [u8]) -> usize {
 pub struct MasterCore {
     workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
     pub canvas: Canvas,
+    stats: Arc<MasterStats>,
 }
 
 impl MasterCore {
-    pub fn new(workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>, canvas: Canvas) -> Self {
-        Self { workers, canvas }
+    pub fn new(
+        workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
+        canvas: Canvas,
+        stats: Arc<MasterStats>,
+    ) -> Self {
+        Self {
+            workers,
+            canvas,
+            stats,
+        }
     }
 
     pub fn run(&self, core_id: usize) {
@@ -105,6 +115,7 @@ impl MasterCore {
                     if let Some(pixel) = worker_queue.pop() {
                         self.canvas
                             .set_pixel(pixel.x as usize, pixel.y as usize, pixel.color);
+                        self.stats.pixels_applied.inc();
                     } else {
                         break;
                     }
@@ -124,10 +135,16 @@ impl MasterCore {
                     let dst = &mut crate::canvas::COMPRESSED_BUFFER_POOL[next_active].data;
                     let compressed_len = rle_compress(src, dst);
                     crate::canvas::COMPRESSED_LENS[next_active] = compressed_len;
+                    self.stats.snapshots_encoded.inc();
+                    self.stats.snapshot_encoded_bytes.add(compressed_len as u64);
                 }
 
                 crate::canvas::ACTIVE_INDEX.store(next_active, Ordering::Release);
 
+                let interval = now - last_broadcast_time;
+                self.stats.publications.inc();
+                self.stats.publication_interval_ms_sum.add(interval);
+                self.stats.publication_interval_ms_max.raise_to(interval);
                 last_broadcast_time = now;
             }
 

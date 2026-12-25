@@ -3,6 +3,7 @@ pub mod const_settings;
 pub mod cooldown;
 pub mod master;
 pub mod spsc;
+pub mod stats;
 pub mod time;
 pub mod timing_wheel;
 pub mod transport;
