@@ -91,8 +91,10 @@ def run(args, config, out, tune="", profile=False):
     if len(cpus) < count:
         sys.exit(f"the server has too few cores for {config['server_workers']} workers and the master")
     config["server_cpus"], config["tune"] = ",".join(cpus[:count]), tune
-    # Interrupts may use the next 8 cores.
-    ssh(args.server, f"sh {HOME}/src/bench/tune.sh {args.address} '{','.join(cpus[count:count + 8])}' {tune}")
+    # Interrupts may use every CPU without a worker, also the second threads of busy cores.
+    total = int(ssh(args.server, "nproc --all"))
+    free = [str(cpu) for cpu in range(total) if str(cpu) not in cpus[:count]]
+    ssh(args.server, f"sh {HOME}/src/bench/tune.sh {args.address} {','.join(free)} {tune}")
 
     server = start(args.server, f"""{results}
         timeout {seconds + 3} python3 ../src/bench/sampler.py --process server --out server_system.jsonl &

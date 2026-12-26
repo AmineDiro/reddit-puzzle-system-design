@@ -67,7 +67,7 @@ class Plan:
         best = worst = None
         for _ in range(8):
             clients -= clients % self.args.processes
-            if passes(*self.measure(f"w{workers}-{cooldown}s-{clients}", workers, clients, cooldown)):
+            if passes(*self.measure(f"w{workers}-{cooldown}s-{clients}", workers, clients, cooldown, tune=self.args.tune)):
                 best, step = clients, 1.15
             else:
                 worst, step = clients, 1 / 1.15

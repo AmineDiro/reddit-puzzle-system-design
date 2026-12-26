@@ -25,6 +25,15 @@ kernel.kptr_restrict = 0
 CONF
 sysctl -p /etc/sysctl.d/99-canvas.conf
 
+for card in /sys/class/net/*/device; do
+    card=$(basename "$(dirname "$card")")
+    # Room for a whole round of packets: all workers send at the same moment.
+    ethtool -G "$card" rx 8192 tx 4096 || ethtool -G "$card" rx 4096 tx 4096 || true
+    # Spread packets over all cores by port. Intel cards look only at the
+    # address, so one core would get everything between two machines.
+    ethtool -N "$card" rx-flow-hash udp4 sdfn || true
+done
+
 # Do not track game packets in the firewall.
 iptables -t raw -A PREROUTING -p udp --dport 4433 -j NOTRACK
 iptables -t raw -A PREROUTING -p udp --sport 4433 -j NOTRACK

@@ -5,13 +5,16 @@ set -eu
 address=$1 cpus=$2
 shift 2
 nics=$(sh "$(dirname "$0")/nics.sh" "$address")
-all=$(cat /sys/devices/system/cpu/online)
+all=$(seq -s, 0 $(($(nproc --all) - 1)))
 
-interrupts_on() { # CPUs
+interrupts_on() { # CPUs, separated by commas: each queue of the card gets the next one
+    count=$(echo "$1" | tr , '\n' | wc -l)
     for nic in $nics; do
-        for irq in /sys/class/net/"$nic"/device/msi_irqs/*; do
+        i=0
+        for irq in $(ls "/sys/class/net/$nic/device/msi_irqs" | sort -n); do
             # The kernel refuses to move some of them.
-            echo "$1" > "/proc/irq/${irq##*/}/smp_affinity_list" || true
+            echo "$1" | cut -d, -f$((i % count + 1)) > "/proc/irq/$irq/smp_affinity_list" || true
+            i=$((i + 1))
         done
     done
 }
