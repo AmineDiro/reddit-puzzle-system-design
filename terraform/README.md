@@ -1,69 +1,84 @@
 # Rent two machines for the benchmark
 
-Terraform rents two Scaleway machines by the hour and joins them with a
-25 Gbit/s private network. One runs the server, one simulates the players.
+Terraform rents two real machines at [Cherry Servers](https://www.cherryservers.com)
+(Lithuania) by the hour. One runs the server, one simulates the players.
 
-**Price:** about €0.92 per hour for both, checked in December 2026.
-**You pay from `terraform apply` until `terraform destroy`.**
+| | Each machine |
+|---|---|
+| CPU | 2 x Intel E5-2670v3, 24 cores / 48 threads |
+| RAM | 128 GB |
+| Network | 10 Gbit/s, private network included |
+| Price | EUR 0.91 per hour plus VAT, checked in December 2026 |
 
-## 1. Prepare once (free)
+**You pay from `terraform apply` until `terraform destroy`.** Two hours with both
+machines cost about EUR 3.63 plus VAT.
 
-1. Create an account on [console.scaleway.com](https://console.scaleway.com)
-   and add a payment method.
-2. Install Terraform: `brew install hashicorp/tap/terraform`
-3. Show your public SSH key: `cat ~/.ssh/id_ed25519.pub`.
-   No such file? Create one with `ssh-keygen -t ed25519`.
-4. In the console, open the project dashboard, click **Add SSH key**, paste the
-   key and name it `canvas`.
-5. Open **IAM > API keys > Generate API key**. The secret key is shown only once.
-6. Save this as `~/.scaleway-canvas`, outside the repo:
+## 1. Prepare once
+
+1. Ask the [live chat](https://www.cherryservers.com) first: *"Can I top up about
+   10 EUR by PayPal and order two hourly servers without ID verification?"*
+2. Create an account on [portal.cherryservers.com](https://portal.cherryservers.com).
+3. Top up the team balance by PayPal, about EUR 10. Don't add a card: that needs
+   an ID check, and could charge you automatically.
+4. Create an API key at **Settings > API keys**.
+5. Find the number of your project: open it in the portal and look at the
+   address of the page.
+6. No file `~/.ssh/id_ed25519.pub`? Create it with `ssh-keygen -t ed25519`.
+7. Save this as `~/.cherry-canvas`, outside the repo, and never commit it:
 
    ```bash
-   export SCW_ACCESS_KEY="..."
-   export SCW_SECRET_KEY="..."
-   export SCW_DEFAULT_PROJECT_ID="..."        # console: project settings
-   export SCW_DEFAULT_ORGANIZATION_ID="..."   # console: organization settings
-   export TF_VAR_ssh_key_name="canvas"
+   export CHERRY_API_KEY="..."
+   export TF_VAR_project_id="..."
    ```
 
-   Then run `chmod 600 ~/.scaleway-canvas`. Never commit these keys.
+   Then run `chmod 600 ~/.cherry-canvas`.
 
 ## 2. Check (free)
 
 ```bash
-source ~/.scaleway-canvas
+source ~/.cherry-canvas
 cd terraform
 terraform init
-terraform plan
+terraform plan        # must end with: Plan: 3 to add, 0 to change, 0 to destroy
 ```
 
-`plan` rents nothing. It checks your keys, the names of the machines and
-whether they are in stock. It should end with
-`Plan: 5 to add, 0 to change, 0 to destroy`.
+`plan` rents nothing. It doesn't check the stock or your balance.
+[This list](https://api.cherryservers.com/v1/plans) shows the stock: search for
+`2x-e5-2670v3`.
 
 ## 3. Rent (the billing starts)
 
 ```bash
-terraform apply       # shows the plan again, type "yes"
-terraform output      # addresses of both machines
+terraform apply       # type "yes"
+terraform output      # public and private addresses
 ```
 
 Set an alarm now, so you don't forget step 5.
 
-Log in with the `public_ip` from the output:
+When a machine starts, `setup.sh` installs the tools and tunes Linux. Wait until
+it is done, on both machines:
 
 ```bash
-ssh root@PUBLIC_IP    # if root is refused, try ubuntu@PUBLIC_IP
+ssh root@PUBLIC_IP 'ls /root/ready || tail -3 /var/log/canvas-setup.log'
 ```
 
-## 4. Run the benchmark
+## 4. Test
 
-Terraform only rents the machines. Ansible sets them up, see
-[ansible/README.md](../ansible/README.md).
+Check the private network and the CPU counters first:
 
-**Not ready for these machines yet.** The Ansible files are still made for the
-old Hetzner machines, and could cut off your access. Don't rent before this is
-fixed.
+```bash
+# on the server
+iperf3 -s
+# on the client: should show close to 10 Gbit/s
+iperf3 -c SERVER_PRIVATE_IP -P 8
+# on both: must show numbers, not "not supported"
+perf stat -e cycles,cache-misses,branch-misses sleep 1
+```
+
+**Always use the private addresses.** The test looks like an attack, and the
+provider could block a machine that does this on its public address.
+
+The benchmark scripts don't work with two machines yet. Don't rent before they do.
 
 ## 5. Delete (the billing stops)
 
@@ -74,18 +89,14 @@ terraform destroy     # type "yes"
 terraform state list  # must print nothing
 ```
 
-Then open **Elastic Metal** in the console and check that the list is empty.
-Don't just shut the machines down, delete them.
+Then check in the portal that no server is left. Switching a machine off is not
+enough, delete it.
 
 ## If something goes wrong
 
-| Problem | What to do |
-|---|---|
-| `sold out` | Change `zone` in `main.tf`, for example to `fr-par-1` |
-| SSH key not found | The name in the console must be the same as `TF_VAR_ssh_key_name` |
-| Quota or permission error | Verify your account in the console, or ask support for more |
-| `apply` stops halfway | Run `terraform destroy`: one machine may already cost money |
-| The players' machine is too slow | Use `EM-I220E-NVMe` for `client` in `main.tf` (16 cores, €0.63/h instead of €0.37/h) |
-
-Keep the `terraform.tfstate` file until everything is deleted. Without it,
-Terraform doesn't know what it rented, and you have to delete it in the console.
+- **`apply` stops halfway:** run `terraform destroy`. One machine may already
+  cost money.
+- **Out of stock:** choose another `plan` with 10 Gbit/s from the list above.
+- **`/root/ready` never appears:** read `/var/log/canvas-setup.log` on the machine.
+- **Keep `terraform.tfstate`** until everything is deleted. Without it, Terraform
+  doesn't know what it rented, and you have to delete it in the portal.
