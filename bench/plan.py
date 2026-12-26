@@ -19,7 +19,7 @@ HEAVY, CALM = 20, 300  # seconds between two paints of a player
 def passes(metrics, problems):
     """PLAN.md, "When does a limit count?". A busy worker alone is fine."""
     problems = [p for p in problems if p != "a server worker is saturated"]
-    return not problems and metrics["latency_p99_ms"] <= 200 and metrics["delivery_ratio"] >= 0.99
+    return not problems and metrics["latency_p99_ms"] <= 200 and metrics["up_to_date"] >= 0.99
 
 
 class Plan:

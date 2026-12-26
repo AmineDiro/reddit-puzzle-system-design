@@ -163,6 +163,7 @@ def analyze(run_dir, config):
             "window_secs": secs,
             "active_mean": c_mean["active"],
             "active_min": c_min["active"],
+            "up_to_date": ratio(c_mean.get("synced"), c_mean["active"]),
             "connect_failures": c["failed"],
             "connections_dropped": c.get("dropped_total"),
             "connects_s": per_sec("connected_total"),
