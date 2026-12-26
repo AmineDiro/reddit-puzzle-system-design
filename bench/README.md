@@ -104,9 +104,16 @@ workloads are in `scenarios.json`. `--help` lists everything.
 
 ## 7. Real machines
 
-The same command can drive the machines of an Ansible inventory. **Nobody has
-tried this on real machines yet.** See
-[ansible/README.md](../ansible/README.md#comparing-commits).
+`remote.py` runs the benchmark on two machines over SSH: one for the server, one
+for the players. [terraform/README.md](../terraform/README.md) shows how to rent
+two of them for a few hours.
+
+```bash
+python3 bench/remote.py --server root@1.2.3.4 --client root@1.2.3.5 \
+    --address 10.0.0.1 --workers 1 --clients 4000 6000 8000
+```
+
+It also counts the cache misses of the workers (`perf.txt` in the results).
 
 ## How it works
 

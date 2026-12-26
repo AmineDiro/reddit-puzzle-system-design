@@ -78,11 +78,20 @@ perf stat -e cycles,cache-misses,branch-misses sleep 1
 **Always use the private addresses.** The test looks like an attack, and the
 provider could block a machine that does this on its public address.
 
-The benchmark scripts don't work with two machines yet. Don't rent before they do.
+Then run the benchmark from the top folder of the repository, on your laptop:
+
+```bash
+python3 bench/remote.py --server root@SERVER_PUBLIC_IP --client root@CLIENT_PUBLIC_IP \
+    --address SERVER_PRIVATE_IP --workers 1 --clients 4000 6000 8000 10000
+```
+
+The first time it compiles everything, which takes a few minutes. The results are
+in `bench_results/` on your laptop, so there is nothing to copy by hand.
+`--profile` also records where the CPU time goes. `--help` lists all options.
 
 ## 5. Delete (the billing stops)
 
-Copy your results first: this deletes everything on the machines.
+This deletes everything on the machines. The results are already on your laptop.
 
 ```bash
 terraform destroy     # type "yes"
