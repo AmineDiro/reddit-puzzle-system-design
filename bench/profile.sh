@@ -23,11 +23,11 @@ for event in cycle_activity.stalls_l2_pending cycle_activity.stalls_ldm_pending 
     if perf stat -e "$event" true > /dev/null 2>&1; then events=$events,$event; fi
 done
 perf stat -o memory.txt -t "$threads" -e "$events" sleep 5
-perf record -q -F 997 -g -t "$threads" -o ../cpu.data sleep 5
-perf record -q -e mem_load_uops_retired.l3_miss:pp -c 1009 -g -t "$threads" -o ../misses.data sleep 5
+perf record -q -F 299 -g -t "$threads" -o ../cpu.data sleep 5
+perf record -q -e mem_load_uops_retired.l3_miss:pp -c 20011 -g -t "$threads" -o ../misses.data sleep 5
 perf c2c record -o ../shared.data -a sleep 5 > /dev/null
 
 perf script -i ../cpu.data | gzip > perf.script.gz
 perf report -i ../misses.data --stdio --no-children -g caller,0.5,callee --percent-limit 1 > misses.txt
-perf c2c report -i ../shared.data --stdio > shared.txt
+timeout 60 perf c2c report -i ../shared.data --stdio > shared.txt
 rm -f ../cpu.data ../misses.data ../shared.data
