@@ -44,6 +44,11 @@ struct Args {
     /// Ignore this share of the received packets, like a bad network.
     #[arg(long, default_value_t = 0.0)]
     loss_percent: f64,
+    /// Every user is a random distance away: packets to the server, such as
+    /// acknowledgements and paints, leave this many milliseconds later. Two
+    /// numbers, the shortest and the longest delay.
+    #[arg(long, num_args = 2, default_values_t = [0, 0])]
+    delay_ms: Vec<u64>,
     /// Clients that decode every broadcast, to measure updates and
     /// paint-to-visible latency. The others only count datagrams and bytes,
     /// after full QUIC processing.

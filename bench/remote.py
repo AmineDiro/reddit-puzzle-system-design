@@ -18,6 +18,7 @@ import analyze
 import harness
 
 HOME = "canvas"  # folder on both machines
+HUGE_PAGES = "GLIBC_TUNABLES=glibc.malloc.hugetlb=1:glibc.malloc.top_pad=67108864"  # see docker/Dockerfile
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]
 
 # One CPU per core, those next to the network card first. Then their second threads,
@@ -101,7 +102,7 @@ def run(args, config, out, tune="", profile=False):
 
     server = start(args.server, f"""{results}
         timeout {seconds + 3} python3 ../src/bench/sampler.py --process server --out server_system.jsonl &
-        timeout {seconds + 3} taskset -c {config['server_cpus']} ../server --workers {config['server_workers']} \\
+        {HUGE_PAGES} timeout {seconds + 3} taskset -c {config['server_cpus']} ../server --workers {config['server_workers']} \\
             --stats-dir . {harness.server_args(config)} > server.log 2>&1""")
     time.sleep(3)
     client = start(args.client, f"""{results}
@@ -133,7 +134,7 @@ def measure(args, commit, out, workers, clients, cooldown=20, tune="", profile=F
         "clients": clients, "processes": args.processes, "endpoints": 256,
         "server_workers": workers, "cooldown_secs": cooldown,
         "ramp_secs": max(5, clients // 2500), "warmup_secs": 10, "measure_secs": args.measure_secs,
-        "extra_server_args": server_args,
+        "extra_server_args": server_args, "extra_client_args": args.client_args,
     })  # fmt: skip
     out.mkdir(parents=True)
     metrics, problems = run(args, config, out, tune, profile)
@@ -155,6 +156,7 @@ def machine_arguments(description):
     parser.add_argument("--address", required=True, help="private address of the server")
     parser.add_argument("--processes", type=int, default=8, help="load generators, one core each")
     parser.add_argument("--measure-secs", type=int, default=15)
+    parser.add_argument("--client-args", default="", help='for example "--delay-ms 20 50" for distant players')
     parser.add_argument("--revision", default="HEAD")
     return parser
 

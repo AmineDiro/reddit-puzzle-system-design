@@ -24,7 +24,7 @@ use rand::{Rng, SeedableRng};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Application events handled before packets get a turn again.
 const BATCH: usize = 128;
@@ -49,6 +49,7 @@ struct Session {
     /// `None` once the connection is lost and only has to drain.
     user: Option<usize>,
     socket: usize,
+    delay: Duration,
     established: bool,
     in_ready_queue: bool,
     /// The one entry in `timers` that counts; others for this slot are stale.
@@ -84,6 +85,8 @@ pub struct Engine {
     /// QUIC timers by session, kept apart from what users want to do.
     timers: BinaryHeap<Reverse<(Instant, usize)>>,
     actions: BinaryHeap<Reverse<(Instant, Action, usize)>>,
+    /// Packets on their way to the server, with their socket.
+    delayed: BinaryHeap<Reverse<(Instant, usize, Bytes)>>,
 }
 
 impl Engine {
@@ -119,6 +122,7 @@ impl Engine {
             ready: VecDeque::new(),
             timers: BinaryHeap::new(),
             actions,
+            delayed: BinaryHeap::new(),
         }
     }
 
@@ -130,7 +134,8 @@ impl Engine {
     pub fn next_deadline(&self) -> Option<Instant> {
         let timer = self.timers.peek().map(|Reverse((at, _))| *at);
         let action = self.actions.peek().map(|Reverse((at, ..))| *at);
-        timer.into_iter().chain(action).min()
+        let packet = self.delayed.peek().map(|Reverse((at, ..))| *at);
+        timer.into_iter().chain(action).chain(packet).min()
     }
 
     /// Handle one received UDP payload.
@@ -187,11 +192,20 @@ impl Engine {
     /// The next packet to send and the socket to send it from, or `None` when
     /// no session has anything left to send.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<(usize, Bytes)> {
+        if self.delayed.peek().is_some_and(|packet| packet.0.0 <= now) {
+            let Reverse((_, socket, packet)) = self.delayed.pop()?;
+            return Some((socket, packet));
+        }
         while let Some(&slot) = self.ready.front() {
             if let Some(session) = &mut self.sessions[slot] {
                 if let Some(transmit) = session.conn.poll_transmit(now, 1) {
                     // Take turns, so that one session cannot starve the rest.
                     self.ready.rotate_left(1);
+                    if !session.delay.is_zero() {
+                        let packet = (now + session.delay, session.socket, transmit.contents);
+                        self.delayed.push(Reverse(packet));
+                        continue;
+                    }
                     return Some((session.socket, transmit.contents));
                 }
                 session.in_ready_queue = false;
@@ -271,10 +285,12 @@ impl Engine {
         };
         let user = &mut self.users[id];
         user.session = Some(handle.0);
+        let delay = &self.shared.args.delay_ms;
         let session = Session {
             conn,
             user: Some(id),
             socket: user.socket,
+            delay: Duration::from_millis(self.network.gen_range(delay[0]..=delay[1])),
             established: false,
             in_ready_queue: false,
             timer: None,
@@ -502,7 +518,6 @@ mod tests {
     use quinn_proto::{ServerConfig, Transmit};
     use std::collections::HashMap;
     use std::net::SocketAddr;
-    use std::time::Duration;
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -740,6 +755,17 @@ mod tests {
         assert_eq!(world.server.accepted, 10);
         // The lost sessions have drained and are gone.
         assert_eq!(world.engine.sessions.iter().flatten().count(), 5);
+    }
+
+    #[test]
+    fn packets_of_distant_users_arrive_later() {
+        let mut world = World::new("--clients 5 --timing idle --delay-ms 20 50");
+        world.run(MS * 19);
+        assert_eq!(world.server.accepted, 0);
+        world.run(MS * 300);
+        assert_eq!(world.metrics.active.get(), 5);
+        let mut sessions = world.engine.sessions.iter().flatten();
+        assert!(sessions.all(|s| (MS * 20..=MS * 50).contains(&s.delay)));
     }
 
     #[test]
