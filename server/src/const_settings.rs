@@ -160,6 +160,10 @@ pub const TAG_OUTGOING_UDP: u64 = 2;
 ///   complete, so the flush loop naturally throttles itself when items run out.
 pub const TX_CAPACITY: usize = MAX_CONNECTIONS_PER_WORKER;
 
+/// A broadcast goes out in groups of this many connections. 16 used less CPU
+/// than 64 or 256.
+pub const BROADCAST_GROUP: u32 = 16;
+
 // ---------------------------------------------------------------------------
 // msghdr / ancillary control buffer
 // ---------------------------------------------------------------------------
