@@ -8,6 +8,17 @@ System design might be fake. I just wanted to see the absolute limits of a 10-ye
 ### What we are doing
 Building an ultra-high-throughput, low-overhead UDP/QUIC server to handle tens of thousands of concurrent client connections and pixel updates on a shared 1000x1000 canvas.
 
+### Known limits
+
+![Limits](./docs/figures/limits.svg)
+
+On a laptop (Apple M4 Pro, Linux VM), 2 workers serve 22,000 players who each
+paint every 20 seconds: 99% of paints are visible within 200 ms. Above that,
+the CPU is the limit. Measure your own machine, then set `--max-clients` and the
+server refuses everybody above it.
+
+More numbers: [docs/server_benchmarks.md](docs/server_benchmarks.md).
+
 ### Repository layout
 
 | Path | What it is |

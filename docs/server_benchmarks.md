@@ -60,6 +60,74 @@ Memory fell by 6%. We accept that: the code is shorter and has less `unsafe`.
 Later, `4bee13e` removed counters that nothing reads. It was not measured on its
 own.
 
+## Known limits
+
+We raised the number of players until the server broke. Same setup as above, but
+with up to 30,000 players and 10 s to settle.
+
+![Limits](figures/limits.svg)
+
+**With 2 workers, 22,000 players work well**: 99% are up to date and 99% of
+paints are visible within 200 ms. Above that, the workers run out of CPU.
+
+Before (`cbf4526`), an overloaded server lost updates, answered with full
+canvases, and that overloaded it more. After (`8f94bb8`), it holds 2,000 more
+players. Far above the limit, it is still as bad as before.
+
+| Commit | Change |
+|---|---|
+| `fd57720` | Each update, a worker sends only a limited amount of full canvases. |
+| `0ac85f5` | A client that missed updates gets these again, not the full canvas. |
+| `8f94bb8` | All missed updates are merged into one list with the latest colors. |
+| `63a5525` | `--max-clients` refuses players above a chosen number. |
+
+- **Refusing works:** 40,000 players tried to join a server with room for 20,000.
+  Exactly 20,000 got in, and they still saw 99% of paints within 200 ms.
+- **Merging is fast:** 5 us for 4 missed updates, 155 us for a whole minute.
+
+To choose `--max-clients`, measure the limit on your own machine and stay a bit
+below it.
+
+## Less CPU for 20,000 players
+
+A profile showed that the workers wait for RAM about a quarter of the time: the
+data of 20,000 players does not fit into the CPU cache. So we load it less often.
+
+![CPU](figures/cpu.svg)
+
+Each commit against the version before it, 3 runs each:
+
+| Commit | Change | Worker CPU |
+|---|---|---:|
+| `c48ed70` | Read the clock once per timer check, not once per player | -2.6% |
+| `5d64ead` | Keep all timers in one small list | -3.8% |
+| `f5af64f` | Remove the clock thread and unused code | +1.6%, but simpler |
+| `dfd8044` | Queue and send an update in one visit per player | -3.7% |
+| `0d547a7` | Read the clock once per round of the worker loop | no change, but simpler |
+
+Together the workers went from 1.49 to 1.36 cores, **9% less**. The picture shows
+one recording of each version, so its numbers differ a little.
+
+## The master alone
+
+`server/examples/master_bench.rs` runs the real master without a network. On an
+Apple M4 Pro it takes at least 17 million paints per second and stays on time
+with the queues of 200 workers. One million players who paint every 5 minutes
+need 3,300 per second. **The master is not the bottleneck.**
+
+```bash
+cargo run --release -p server --example master_bench -- 100 50000
+```
+
+## Idea: fewer confirmations
+
+Our simulated players confirm every update. In a quick test they confirmed only
+every 4th, and the workers needed 28% less CPU (1.37 to 0.99 cores, 2 runs each).
+26,000 players then worked well, 30,000 did not.
+
+This is not in the code. The browser decides how often it confirms, so the
+server would have to ask for it, and we found no support for that in quiche.
+
 ## Broadcast interval
 
 How often clients get updates is the strongest setting. 2 runs each:
@@ -100,7 +168,10 @@ full canvas now really arrives. Optimization 6 removed that cost again.
 
 - Nothing has run on real servers. The Ansible playbook for it exists but has
   never been used.
-- Only 10,000 clients on 2 workers were measured.
+- Only 2 workers were measured, on one laptop.
+- Above 22,000 players the load generator lost packets too, because it used too
+  few sockets. With `--endpoints 256` it loses none up to 26,000 players. The
+  limit stays at about 22,000.
 
 ## Run it again
 
