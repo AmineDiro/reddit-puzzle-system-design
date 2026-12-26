@@ -28,6 +28,6 @@ perf record -q -e mem_load_uops_retired.l3_miss:pp -c 20011 -g -t "$threads" -o 
 perf c2c record -o ../shared.data -a sleep 5 > /dev/null
 
 perf script -i ../cpu.data | gzip > perf.script.gz
-perf report -i ../misses.data --stdio --no-children -g caller,0.5,callee --percent-limit 1 > misses.txt
+perf script -i ../misses.data -G -F ip,sym | awk 'NF { $1 = ""; print }' | sort | uniq -c | sort -rn > misses.txt
 timeout 60 perf c2c report -i ../shared.data --stdio > shared.txt
 rm -f ../cpu.data ../misses.data ../shared.data

@@ -181,7 +181,7 @@ def analyze(run_dir, config):
             ),
         }
     )
-    for q in (50, 95, 99):
+    for q in (50, 90, 95, 99):
         for prefix, unit in (("latency", "ms"), ("lateness", "us")):
             counts, bounds = histogram(c, prefix, unit)
             metrics[f"{prefix}_p{q}_{unit}"] = histogram_quantile(counts, bounds, q / 100)
