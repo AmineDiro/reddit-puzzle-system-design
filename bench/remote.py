@@ -20,19 +20,22 @@ import harness
 HOME = "canvas"  # folder on both machines
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]
 
-# One CPU per core, those next to the network card first.
+# One CPU per core, those next to the network card first. Then their second threads,
+# the one that shares a core with the master last.
 PICK_CPUS = """
 import os, subprocess, sys
 nic = subprocess.run(["sh", "canvas/src/bench/nics.sh", sys.argv[1]], capture_output=True, text=True).stdout.split()
 try: node = int(open(f"/sys/class/net/{nic[0]}/device/numa_node").read())
 except (OSError, IndexError): node = 0
-seen, cores = set(), []
+seen, cores, seconds = set(), [], []
 for line in subprocess.run(["lscpu", "-p=CPU,CORE,SOCKET,NODE"], capture_output=True, text=True).stdout.splitlines():
     if line.startswith("#"): continue
     cpu, core, socket, home = (int(x or 0) for x in line.split(","))
     if cpu in os.sched_getaffinity(0) and (core, socket) not in seen:
         seen.add((core, socket)); cores.append((home != max(node, 0), cpu))
-print(",".join(str(cpu) for _, cpu in sorted(cores)))
+    elif cpu in os.sched_getaffinity(0):
+        seconds.append(cpu)
+print(",".join(str(cpu) for cpu in [cpu for _, cpu in sorted(cores)] + sorted(seconds)[1:] + sorted(seconds)[:1]))
 """
 
 
