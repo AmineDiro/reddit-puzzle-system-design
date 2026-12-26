@@ -90,7 +90,7 @@ def nic_counters():
     for nic in sorted(os.listdir("/sys/class/net")):
         if nic == "lo" or not os.path.isdir(f"/sys/class/net/{nic}/statistics"):
             continue
-        names = ["rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped"]
+        names = ["rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped", "rx_missed_errors"]
         base = f"/sys/class/net/{nic}/statistics"
         nics[nic] = {n: int(read(f"{base}/{n}") or 0) for n in names}
     return nics

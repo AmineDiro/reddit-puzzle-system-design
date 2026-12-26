@@ -98,10 +98,10 @@ def system_metrics(rows, start, end):
         for cpu in last["cpus"]
     }
     udp = {k: last["udp"][k] - first["udp"].get(k, 0) for k in last["udp"]}
-    nic = {"rx_dropped": 0, "tx_dropped": 0}
+    nic = {"rx_dropped": 0, "tx_dropped": 0, "rx_missed_errors": 0}
     for name, counters in last["nics"].items():
         for key in nic:
-            nic[key] += counters[key] - first["nics"].get(name, counters)[key]
+            nic[key] += counters.get(key, 0) - first["nics"].get(name, counters).get(key, 0)
     return {
         "cpu_cores": sum(cpu_by_thread.values()),
         "cpu_by_thread": cpu_by_thread,
@@ -111,7 +111,7 @@ def system_metrics(rows, start, end):
         "ctx_switches_s": switches / seconds,
         "udp_rcvbuf_errors": udp.get("RcvbufErrors"),
         "udp_sndbuf_errors": udp.get("SndbufErrors"),
-        "nic_drops": nic["rx_dropped"] + nic["tx_dropped"],
+        "nic_drops": sum(nic.values()),
     }
 
 
@@ -206,7 +206,10 @@ def analyze(run_dir, config):
         metrics["server_busiest_worker"] = max(workers.values(), default=None)
         metrics["server_rss_mb"] = server_system["rss_mb"]
         metrics["server_udp_rcvbuf_errors"] = server_system["udp_rcvbuf_errors"]
+        metrics["server_nic_drops"] = server_system["nic_drops"]
         busy = server_system["cpu_busy"].values()
+        # Interrupts included, which no thread is charged for.
+        metrics["server_machine_cpu_cores"] = sum(b or 0 for b in busy)
         # Everything the VM ran that is neither the server nor the clients.
         # Kernel network work outside process context is included.
         metrics["other_cpu_cores"] = (

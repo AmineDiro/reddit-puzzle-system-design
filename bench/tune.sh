@@ -1,0 +1,46 @@
+#!/bin/sh
+# Go back to the normal settings, then switch on the named ones.
+# usage: tune.sh <address> <CPUs for interrupts> [irq] [coalesce] [hugepages]
+set -eu
+address=$1 cpus=$2
+shift 2
+nics=$(sh "$(dirname "$0")/nics.sh" "$address")
+all=$(cat /sys/devices/system/cpu/online)
+
+interrupts_on() { # CPUs
+    for nic in $nics; do
+        for irq in /sys/class/net/"$nic"/device/msi_irqs/*; do
+            # The kernel refuses to move some of them.
+            echo "$1" > "/proc/irq/${irq##*/}/smp_affinity_list" || true
+        done
+    done
+}
+
+wait_for_interrupts() { # microseconds; "normal" for what the card had at first
+    for nic in $nics; do
+        saved=/tmp/coalesce-$nic
+        [ -f "$saved" ] || ethtool -c "$nic" | awk '/^rx-usecs:/ { print $2 }' > "$saved"
+        usecs=$1
+        [ "$usecs" != normal ] || usecs=$(cat "$saved")
+        [ "$(ethtool -c "$nic" | awk '/^rx-usecs:/ { print $2 }')" = "$usecs" ] || ethtool -C "$nic" rx-usecs "$usecs"
+    done
+}
+
+huge_pages=/sys/kernel/mm/transparent_hugepage/enabled
+if [ -n "$nics" ]; then
+    # irqbalance would move the interrupts again.
+    systemctl stop irqbalance 2> /dev/null || true
+    interrupts_on "$all"
+    wait_for_interrupts normal
+fi
+[ ! -w "$huge_pages" ] || echo madvise > "$huge_pages"
+
+for tuning in "$@"; do
+    case $tuning in
+        irq) interrupts_on "$cpus" ;;
+        coalesce) wait_for_interrupts 100 ;;
+        hugepages) echo always > "$huge_pages" ;;
+        *) echo "unknown tuning: $tuning" >&2; exit 1 ;;
+    esac
+done
+sleep 2 # some network cards restart after a change
