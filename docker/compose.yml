@@ -1,0 +1,56 @@
+# Server and one load generator on one Linux host.
+# From the repository root: docker compose -f docker/compose.yml up --build
+#
+# Optional variables: WORKERS, CLIENTS, and SERVER_CPUS and CLIENT_CPUS to pin
+# the containers to cores. The original setup on a Ryzen 3600X:
+#   SERVER_CPUS=0-2,6-8 CLIENT_CPUS=3,9 WORKERS=5 CLIENTS=20000
+name: canvas
+networks:
+  canvas_net:
+    name: canvas_net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.5.0.0/16
+
+# Common configuration for high-performance networking and bare-metal access
+x-common-config: &common-config
+  privileged: true
+  ulimits:
+    nofile:
+      soft: 1048576
+      hard: 1048576
+    memlock: -1
+  sysctls:
+    # Namespaced sysctls only.
+    # Global ones (net.core.*) must be set on the host using scripts/run_optimized.sh
+    - net.ipv4.ip_local_port_range=1024 65535
+
+services:
+  server:
+    <<: *common-config
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: server
+    networks:
+      canvas_net:
+        ipv4_address: 10.5.0.10
+    cpuset: "${SERVER_CPUS:-}"
+    command: ["server", "--workers", "${WORKERS:-2}"]
+    ports:
+      - "4433:4433/udp"
+
+  worker_1:
+    <<: *common-config
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: loadgen
+    networks:
+      canvas_net:
+        ipv4_address: 10.5.0.2
+    cpuset: "${CLIENT_CPUS:-}"
+    volumes:
+      - ../test_results:/metrics
+    command: ["./loadgen", "--target", "10.5.0.10:4433", "--clients", "${CLIENTS:-1000}", "--id", "worker_1", "--max-conn-jitter", "30000", "--min-pixel-wait", "20", "--max-pixel-wait", "20"]

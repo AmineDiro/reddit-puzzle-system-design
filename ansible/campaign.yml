@@ -1,0 +1,147 @@
+---
+# ansible/campaign.yml
+# One build or one measurement for bench/campaign.py, which passes all variables.
+#
+# Separate from benchmark.yml: sources arrive as an archive of the commit, so
+# unpublished commits work, and every commit has its own directory and binary.
+# Only processes recorded in PID files below campaign_dir are ever stopped.
+
+- name: Build one commit
+  hosts: all
+  become: true
+  gather_facts: false
+  tags: [build]
+  vars:
+    campaign_dir: /opt/canvas-campaign
+    commit_dir: "{{ campaign_dir }}/{{ commit }}"
+  tasks:
+    - name: Build where it is needed
+      when: role == build_role
+      block:
+        - name: Look for a finished build
+          ansible.builtin.stat:
+            path: "{{ commit_dir }}/{{ build_role }}"
+          register: binary
+
+        - name: Create the source directory
+          ansible.builtin.file:
+            path: "{{ commit_dir }}/src"
+            state: directory
+            mode: "0755"
+
+        - name: Unpack the sources
+          ansible.builtin.unarchive:
+            src: "{{ archive }}"
+            dest: "{{ commit_dir }}/src"
+            extra_opts: ["--touch"]   # fresh mtimes: the target directory is shared
+          when: not binary.stat.exists
+
+        - name: Compile
+          ansible.builtin.shell: |
+            . $HOME/.cargo/env
+            cargo build --release --locked -p {{ build_role }} \
+              {% if build_role == 'server' %}--config 'profile.release.lto="fat"' --config 'profile.release.codegen-units=1'{% endif %}
+
+            cp {{ campaign_dir }}/target/release/{{ build_role }} {{ commit_dir }}/{{ build_role }}.tmp
+            mv {{ commit_dir }}/{{ build_role }}.tmp {{ commit_dir }}/{{ build_role }}
+          args:
+            chdir: "{{ commit_dir }}/src"
+          environment:
+            RUSTFLAGS: "-C target-cpu=native"
+            CARGO_HOME: /root/.cargo
+            RUSTUP_HOME: /root/.rustup
+            CARGO_TARGET_DIR: "{{ campaign_dir }}/target"
+          when: not binary.stat.exists
+          changed_when: true
+          async: 1200
+          poll: 15
+
+- name: Stop leftovers of an interrupted campaign run
+  hosts: all
+  become: true
+  gather_facts: false
+  tags: [run]
+  tasks:
+    - name: Stop recorded processes
+      ansible.builtin.include_tasks: tasks/campaign_stop.yml
+
+- name: Start the server
+  hosts: server
+  become: true
+  gather_facts: false
+  tags: [run]
+  vars:
+    campaign_dir: /opt/canvas-campaign
+  tasks:
+    - name: Refuse to share the port with another server
+      ansible.builtin.shell: "! ss -Hlun 'sport = :4433' | grep -q ."
+      changed_when: false
+
+    - name: Start server and sampler
+      ansible.builtin.shell: |
+        ulimit -n 1048576
+        cd {{ campaign_dir }}/run
+        nohup {{ campaign_dir }}/{{ server_commit }}/server --workers {{ server_workers }} \
+          --stats-dir {{ campaign_dir }}/run {{ server_args }} > server.log 2>&1 &
+        echo $! >> pids
+        nohup python3 sampler.py --process server --out server_system.jsonl > /dev/null 2>&1 &
+        echo $! >> pids
+        sleep 3
+      changed_when: true
+
+- name: Start the load generators
+  hosts: clients
+  become: true
+  gather_facts: false
+  tags: [run]
+  vars:
+    campaign_dir: /opt/canvas-campaign
+    # Processes are spread over all client machines.
+    processes_here: "{{ (client_processes | int) // (groups['clients'] | length) }}"
+  tasks:
+    - name: Check that processes divide evenly
+      ansible.builtin.assert:
+        that: (client_processes | int) % (groups['clients'] | length) == 0
+
+    - name: Start load generators and sampler
+      ansible.builtin.shell: |
+        ulimit -n 1048576
+        cd {{ campaign_dir }}/run
+        nohup python3 sampler.py --process client --out loadgen-{{ inventory_hostname }}_system.jsonl > /dev/null 2>&1 &
+        echo $! >> pids
+        for i in $(seq 1 {{ processes_here }}); do
+          name="loadgen-{{ inventory_hostname }}-$i"
+          nohup {{ campaign_dir }}/{{ client_commit }}/client --target {{ server_private_ip }}:4433 \
+            --id "$name" --metrics-dir . {{ client_args }} > "$name.log" 2>&1 &
+          echo $! >> pids
+        done
+      changed_when: true
+
+- name: Wait for the measurement
+  hosts: localhost
+  gather_facts: false
+  tags: [run]
+  tasks:
+    - name: "Wait {{ run_secs | default(0) }} s"
+      ansible.builtin.pause:
+        seconds: "{{ run_secs }}"
+
+- name: Stop and collect
+  hosts: clients:server
+  become: true
+  gather_facts: false
+  tags: [run]
+  vars:
+    campaign_dir: /opt/canvas-campaign
+  tasks:
+    - name: Stop recorded processes
+      ansible.builtin.include_tasks: tasks/campaign_stop.yml
+      vars:
+        keep_files: true
+
+    - name: Fetch the raw results
+      ansible.posix.synchronize:
+        src: "{{ campaign_dir }}/run/"
+        dest: "{{ out_dir }}/"
+        mode: pull
+        rsync_opts: ["--include=*.csv", "--include=*.log", "--include=*.jsonl", "--exclude=*"]

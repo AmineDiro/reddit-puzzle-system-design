@@ -4,10 +4,18 @@ use crate::cooldown::CooldownArray;
 pub struct TimingWheel {
     pub wheel: Box<[CooldownArray; TIMING_WHEEL_TICKS]>,
     pub current_tick: usize,
+    /// Buckets in use: the cooldown duration in ticks.
+    ticks: usize,
 }
 
 impl TimingWheel {
     pub fn new() -> Self {
+        Self::with_ticks(TIMING_WHEEL_TICKS)
+    }
+
+    /// A wheel with a shorter cooldown, using only the first `ticks` buckets.
+    pub fn with_ticks(ticks: usize) -> Self {
+        assert!((1..=TIMING_WHEEL_TICKS).contains(&ticks));
         // Allocate directly on the heap via Vec to avoid a ~2.4 MB stack frame.
         // Box::new([CooldownArray::new(); TIMING_WHEEL_TICKS]) constructs the
         // full array on the stack before boxing it — fatal in debug builds.
@@ -23,12 +31,13 @@ impl TimingWheel {
         Self {
             wheel,
             current_tick: 0,
+            ticks,
         }
     }
 
     #[inline(always)]
     pub fn tick(&mut self, master: &mut CooldownArray) {
-        self.current_tick = (self.current_tick + 1) % TIMING_WHEEL_TICKS;
+        self.current_tick = (self.current_tick + 1) % self.ticks;
 
         let expiring_users = &mut self.wheel[self.current_tick];
 
@@ -47,7 +56,7 @@ impl TimingWheel {
     /// existing cooldowns are cleared however long the caller was asleep.
     #[inline]
     pub fn advance(&mut self, elapsed_ticks: u64, master: &mut CooldownArray) {
-        for _ in 0..elapsed_ticks.min(TIMING_WHEEL_TICKS as u64) {
+        for _ in 0..elapsed_ticks.min(self.ticks as u64) {
             self.tick(master);
         }
     }
@@ -87,6 +96,20 @@ mod tests {
         // Next tick should clear it
         wheel.tick(&mut master);
         assert!(!master.is_on_cooldown(55));
+    }
+
+    #[test]
+    fn test_shorter_cooldown() {
+        let mut master = CooldownArray::new();
+        let mut wheel = TimingWheel::with_ticks(3);
+        for _ in 0..4 {
+            master.set_cooldown(9);
+            wheel.add_cooldown(9);
+            wheel.advance(2, &mut master);
+            assert!(master.is_on_cooldown(9));
+            wheel.advance(1, &mut master);
+            assert!(!master.is_on_cooldown(9));
+        }
     }
 
     #[test]

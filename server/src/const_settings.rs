@@ -11,6 +11,8 @@
 // │  4. Everything else adapts. Check MEMORY BUDGET at the bottom.             │
 // └─────────────────────────────────────────────────────────────────────────────┘
 
+use std::time::Duration;
+
 // ---------------------------------------------------------------------------
 // Network & Transport  (BASE)
 // ---------------------------------------------------------------------------
@@ -46,46 +48,34 @@ pub const SOCKET_SEND_BUF_SIZE: usize = 32 * 1024 * 1024; // 32 MB
 pub const MAX_CONNECTIONS_PER_WORKER: usize = 65_536;
 
 // ---------------------------------------------------------------------------
-// Application-Layer Data Sizes  (used to derive heuristics below)
-// ---------------------------------------------------------------------------
-
-/// Size of individual pixel wire format: x(u16) + y(u16) + color(u8) = 5 bytes.
-/// Matches size_of::<PixelDatagram>() which is #[repr(C, packed)].
-pub const PIXEL_DATAGRAM_SIZE: usize = 5;
-
-/// Size of a single diff entry in the broadcast diff buffer: index(u32) + color(u8).
-pub const DIFF_ENTRY_SIZE: usize = 5;
-
-/// Estimated QUIC overhead per packet (short header + DATAGRAM frame + AEAD tag).
-///   1 (form byte) + 8 (conn ID) + 4 (pkt num) + 3 (frame hdr) + 16 (AEAD) ≈ 32
-///   Rounded up to 40 for safety margin.
-#[allow(dead_code)]
-const EST_QUIC_OVERHEAD: usize = 40;
-
-/// Estimated total incoming packet size in an io_uring provided buffer.
-/// = recvmsg_out(16) + sockaddr_in(16) + cmsg(MSG_CONTROL_LEN) + QUIC payload.
-/// QUIC payload for a pixel datagram ≈ EST_QUIC_OVERHEAD + PIXEL_DATAGRAM_SIZE.
-#[allow(dead_code)]
-const EST_INCOMING_BUF_USAGE: usize =
-    16 + 16 + MSG_CONTROL_LEN + EST_QUIC_OVERHEAD + PIXEL_DATAGRAM_SIZE; // ~141 bytes
-
-// ---------------------------------------------------------------------------
 // Broadcasting
 // ---------------------------------------------------------------------------
 
 /// Maximum chunk size when broadcasting canvas data to clients.
 ///
 /// Heuristic: must fit in one UDP packet after all headers.
-///   Ethernet MTU (1500) - IP(20) - UDP(8) - QUIC overhead(~40) ≈ 1432
-///   We use 1200 conservatively to handle path MTU < 1500 and IPv6 headers.
-pub const BROADCAST_CHUNK_SIZE: usize = 1200;
+///   quiche sends UDP payloads of at most 1200 bytes, the size every QUIC path
+///   supports, and rejects datagrams that do not fit in one. Headers and the
+///   AEAD tag take up to 45 bytes with the longest connection id.
+pub const BROADCAST_CHUNK_SIZE: usize = 1150;
 
-/// How often the master publishes a new canvas snapshot (milliseconds).
+/// How often the master publishes what changed, unless the command line says
+/// otherwise (milliseconds).
 pub const BROADCAST_INTERVAL_MS: u64 = 100;
 
-/// Send a full (RLE-compressed) canvas every N broadcasts instead of a diff.
-/// 60 × 100ms = every 6 seconds.
-pub const FULL_BROADCAST_INTERVAL: u32 = 60;
+/// When nothing changes, clients get a heartbeat with the number of the next
+/// delta, so that they notice if the last one was lost: once after the first
+/// time, then regularly (milliseconds).
+pub const FIRST_HEARTBEAT_MS: u64 = 1_000;
+pub const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
+
+/// Snapshot bytes a worker starts to send per update. Everybody else waits for
+/// the next update. Without a limit, an overloaded server loses packets, which
+/// makes clients ask for snapshots, which overload it more.
+pub const MAX_SNAPSHOT_BYTES_PER_UPDATE: usize = 2_000_000;
+
+/// The same limit for the merged updates of clients that missed some.
+pub const MAX_CATCH_UP_BYTES_PER_UPDATE: usize = 2_000_000;
 
 // ---------------------------------------------------------------------------
 // Cooldown Bitset  (derived from MAX_CONNECTIONS_PER_WORKER)
@@ -146,6 +136,10 @@ pub const IO_URING_SQ_DEPTH: u32 = {
     1u32 << (u32::BITS - ((target as u32) - 1).leading_zeros())
 };
 
+/// Longest a worker sleeps without I/O (milliseconds). Bounds how late
+/// broadcasts, cooldown ticks and QUIC timeouts run on a quiet worker.
+pub const WORKER_MAX_WAIT_MS: u32 = 10;
+
 /// Buffer Group ID for io_uring provided buffers.
 pub const IO_URING_BGID: u16 = 0;
 
@@ -162,8 +156,7 @@ pub const TAG_OUTGOING_UDP: u64 = 2;
 ///   conn.send() call → 1 TxItem. So MAX_CONNECTIONS_PER_WORKER covers a
 ///   full diff flush without running out of items.
 ///
-///   During a full RLE broadcast (rare, every FULL_BROADCAST_INTERVAL), each
-///   connection may produce many more sends. TX items are recycled as CQEs
+///   A snapshot needs many more sends. TX items are recycled as CQEs
 ///   complete, so the flush loop naturally throttles itself when items run out.
 pub const TX_CAPACITY: usize = MAX_CONNECTIONS_PER_WORKER;
 
@@ -189,13 +182,6 @@ pub const CANVAS_HEIGHT: usize = 1000;
 /// Total number of pixels in the canvas (1 byte per pixel).
 pub const CANVAS_SIZE: usize = CANVAS_WIDTH * CANVAS_HEIGHT;
 
-/// Number of canvas snapshot buffers in the RCU-like pool.
-/// Must be a power of two so the master can advance with a bitmask.
-pub const CANVAS_BUFFER_POOL_SIZE: usize = 16;
-
-/// Bitmask for cycling through the canvas buffer pool indices.
-pub const CANVAS_BUFFER_POOL_MASK: usize = CANVAS_BUFFER_POOL_SIZE - 1;
-
 // ---------------------------------------------------------------------------
 // SPSC Ring Buffer  (worker → master pixel queue)
 // ---------------------------------------------------------------------------
@@ -210,6 +196,10 @@ pub const MASTER_BATCH_DRAIN: usize = 4096;
 // ---------------------------------------------------------------------------
 // QUIC / quiche Configuration
 // ---------------------------------------------------------------------------
+
+/// Close a connection after this long without a packet from its client
+/// (milliseconds). Clients must send keep-alives more often than this.
+pub const QUIC_IDLE_TIMEOUT_MS: u64 = 60_000;
 
 /// Initial QUIC max data (connection-level flow control window).
 pub const QUIC_INITIAL_MAX_DATA: u64 = 10_000_000;
@@ -232,27 +222,18 @@ pub const QUIC_INITIAL_MAX_STREAMS_UNI: u64 = 100;
 /// Datagram send and receive queue depth inside quiche.
 ///
 /// Heuristic: must hold all chunks of one broadcast round per connection.
-///   Diff broadcast: typically 1-5 chunks (well under 1000).
-///   Full broadcast: worst case CANVAS_SIZE*2/BROADCAST_CHUNK_SIZE ≈ 1667 chunks.
-///   But dgram_send is best-effort (errors ignored), so overflow just drops
-///   late chunks — the next full broadcast will resync. 1000 covers all
-///   diffs and most practical full broadcasts.
-pub const QUIC_DGRAM_QUEUE_LEN: usize = 1000;
+///   A round is typically 1-5 datagrams. dgram_send is best-effort: if a
+///   client cannot keep up, the overflow is dropped, the client sees the gap
+///   and asks for it later. The limit bounds the memory of a slow client to
+///   about 150 KB.
+pub const QUIC_DGRAM_QUEUE_LEN: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Connection Maintenance
 // ---------------------------------------------------------------------------
 
-/// Minimum interval (ms) between connection timeout sweeps to avoid
-/// excessive CPU overhead on large connection counts.
-pub const CONN_TIMEOUT_THROTTLE_MS: u128 = 20;
-
-// ---------------------------------------------------------------------------
-// Diff Buffer
-// ---------------------------------------------------------------------------
-
-/// Initial capacity for the per-worker diff buffer used in delta broadcasts.
-pub const DIFF_BUFFER_INITIAL_CAPACITY: usize = 1024;
+/// How often a worker looks for expired connection timers.
+pub const TIMER_CHECK_INTERVAL: Duration = Duration::from_millis(20);
 
 // =============================================================================
 // MEMORY BUDGET PER WORKER  (compile-time computed, for documentation)
@@ -276,16 +257,12 @@ pub const MEM_COOLDOWN: usize = COOLDOWN_ARRAY_LEN * std::mem::size_of::<u64>();
 /// Timing wheel: TIMING_WHEEL_TICKS copies of the cooldown bitset.
 pub const MEM_TIMING_WHEEL: usize = TIMING_WHEEL_TICKS * MEM_COOLDOWN;
 
-/// Canvas copy: last_sent_canvas snapshot.
-pub const MEM_CANVAS_COPY: usize = CANVAS_SIZE;
-
 /// Total estimated heap memory per worker (bytes).
-pub const MEM_PER_WORKER: usize =
-    MEM_BUFFER_SLAB + MEM_TX_ITEMS + MEM_COOLDOWN + MEM_TIMING_WHEEL + MEM_CANVAS_COPY;
+pub const MEM_PER_WORKER: usize = MEM_BUFFER_SLAB + MEM_TX_ITEMS + MEM_COOLDOWN + MEM_TIMING_WHEEL;
 
-/// Total buffer pool memory (static, shared across all workers).
-///   CANVAS_BUFFER_POOL_SIZE × CANVAS_SIZE × 3 (raw + compressed + lens).
-pub const MEM_CANVAS_POOL: usize = CANVAS_BUFFER_POOL_SIZE * CANVAS_SIZE * 3;
+/// The master's canvas, the copy it compares with, and room for the worst-case
+/// compressed canvas. Published updates come on top; they are small.
+pub const MEM_CANVAS: usize = 4 * CANVAS_SIZE;
 
 /// Pretty-print the pre-calculated memory budget to stdout.
 pub fn print_mem_footprint(num_workers: usize) {
@@ -311,10 +288,6 @@ pub fn print_mem_footprint(num_workers: usize) {
         to_mb(MEM_TIMING_WHEEL),
         TIMING_WHEEL_TICKS
     );
-    println!(
-        "    - Canvas Snapshot:    {:>8.2} MB",
-        to_mb(MEM_CANVAS_COPY)
-    );
     println!("    ----------------------------------");
     println!(
         "    TOTAL PER WORKER:     {:>8.2} MB",
@@ -322,14 +295,10 @@ pub fn print_mem_footprint(num_workers: usize) {
     );
     println!();
     println!("  Global Shared Memory:");
-    println!(
-        "    - Canvas RCU Pool:    {:>8.2} MB ({} slots)",
-        to_mb(MEM_CANVAS_POOL),
-        CANVAS_BUFFER_POOL_SIZE
-    );
+    println!("    - Canvas:             {:>8.2} MB", to_mb(MEM_CANVAS));
     println!("    ----------------------------------");
 
-    let total_est = (MEM_PER_WORKER * num_workers) + MEM_CANVAS_POOL;
+    let total_est = (MEM_PER_WORKER * num_workers) + MEM_CANVAS;
     println!(
         "  ESTIMATED TOTAL RSS:    {:>8.2} MB (for {} workers)",
         to_mb(total_est),

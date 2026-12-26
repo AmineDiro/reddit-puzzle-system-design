@@ -113,3 +113,22 @@ ansible/
 | `num_workers` | `47` | `host_vars/canvas-server.yml` | Server worker threads |
 | `nic_iface` | `eth0` | `site.yml` (pin_irqs play) | NIC whose IRQs get pinned |
 | `rmem_max` | 128MB (server) / 64MB (client) | `site.yml` | Kernel socket buffer ceiling |
+
+## Comparing commits
+
+`bench/campaign.py` measures commits one after the other. With `--inventory` it
+uses the machines set up above. **This has not been tried on real machines yet.**
+
+Run `site.yml` once before. Then:
+
+```bash
+python3 bench/campaign.py HEAD~1 HEAD --inventory ansible/inventory.ini --dry-run   # show the plan
+python3 bench/campaign.py HEAD~1 HEAD --inventory ansible/inventory.ini             # run it
+```
+
+- The script copies the sources from your machine. You do not need to push.
+- All files stay in `/opt/canvas-campaign`.
+- It stops only programs it started itself. It does not start if port 4433 is in use.
+- The clocks of all machines must agree.
+
+[bench/README.md](../bench/README.md) explains the results.

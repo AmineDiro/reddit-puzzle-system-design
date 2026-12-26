@@ -1,4 +1,4 @@
-use quinn::ClientConfig;
+use quinn_proto::{ClientConfig, TransportConfig};
 use rustls::client::{ServerCertVerified, ServerCertVerifier};
 use rustls::{Certificate, Error, ServerName};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ impl ServerCertVerifier for RecklessVerifier {
     }
 }
 
-pub fn build_optimized_config() -> ClientConfig {
+pub fn client_config() -> ClientConfig {
     let mut crypto = rustls::ClientConfig::builder()
         .with_safe_defaults()
         .with_custom_certificate_verifier(Arc::new(RecklessVerifier))
@@ -30,21 +30,20 @@ pub fn build_optimized_config() -> ClientConfig {
 
     let mut config = ClientConfig::new(Arc::new(crypto));
 
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = TransportConfig::default();
     // 1 min timeout
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(60).try_into().unwrap()));
 
-    // Aggressively shrink windows for memory efficiency.
-    // Each client only sends 5-byte pixels and receives small broadcast diffs.
-    // Default receive_window is 16MB (!)
-    transport.receive_window(8192u32.into());
-    transport.send_window(4096);
+    // Idle clients must survive quiet periods. Only sent when nothing else is.
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(20)));
 
-    // Stream windows — we don't use streams at all, just datagrams.
-    // Set to minimum to save memory.
-    transport.stream_receive_window(0u32.into());
+    // Small windows save memory: the default receive window is 16 MB (!).
+    // Only snapshots use streams, and they are read as soon as data comes in.
+    transport.receive_window((256u32 * 1024).into());
+    transport.stream_receive_window((128u32 * 1024).into());
+    transport.send_window(4096);
     transport.max_concurrent_bidi_streams(0u32.into());
-    transport.max_concurrent_uni_streams(0u32.into());
+    transport.max_concurrent_uni_streams(4u32.into());
 
     // Datagram buffers — enough for a few broadcast chunks.
     transport.datagram_receive_buffer_size(Some(8192));

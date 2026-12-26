@@ -30,6 +30,11 @@ impl CooldownArray {
         let bit_mask = 1 << (local_id & 63);
         self.bits[chunk_idx] |= bit_mask;
     }
+
+    #[inline(always)]
+    pub fn clear(&mut self, local_id: u32) {
+        self.bits[(local_id >> 6) as usize] &= !(1 << (local_id & 63));
+    }
 }
 
 #[cfg(test)]

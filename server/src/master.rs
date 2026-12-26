@@ -1,8 +1,9 @@
 use crate::canvas::Canvas;
-use crate::const_settings::{BROADCAST_INTERVAL_MS, CANVAS_BUFFER_POOL_MASK, MASTER_BATCH_DRAIN};
+use crate::const_settings::MASTER_BATCH_DRAIN;
 use crate::spsc::SpscRingBuffer;
+use crate::updates::{Publisher, UpdateLog};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub struct PixelWrite {
@@ -82,21 +83,31 @@ pub fn rle_compress(src: &[u8], dst: &mut [u8]) -> usize {
 pub struct MasterCore {
     workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
     pub canvas: Canvas,
+    publisher: Publisher,
+    broadcast_interval: Duration,
 }
 
 impl MasterCore {
-    pub fn new(workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>, canvas: Canvas) -> Self {
-        Self { workers, canvas }
+    pub fn new(
+        workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
+        canvas: Canvas,
+        updates: Arc<UpdateLog>,
+        broadcast_interval_ms: u64,
+    ) -> Self {
+        Self {
+            workers,
+            canvas,
+            publisher: Publisher::new(updates, broadcast_interval_ms),
+            broadcast_interval: Duration::from_millis(broadcast_interval_ms),
+        }
     }
 
-    pub fn run(&self, core_id: usize) {
+    pub fn run(mut self, core_id: usize) {
         // Pin to physical core using core_affinity
         if core_affinity::set_for_current(core_affinity::CoreId { id: core_id }) {
             // Successfully pinned
         }
-        // Use AtomicTime for high-performance timing without syscall overhead
-        let mut last_broadcast_time = crate::time::CLOCK.now_ms();
-        let broadcast_threshold_ms = BROADCAST_INTERVAL_MS;
+        let mut last_broadcast = Instant::now();
 
         loop {
             for worker_queue in &self.workers {
@@ -111,24 +122,10 @@ impl MasterCore {
                 }
             }
 
-            let now = crate::time::CLOCK.now_ms();
-            if now.wrapping_sub(last_broadcast_time) >= broadcast_threshold_ms {
-                let current_active = crate::canvas::ACTIVE_INDEX.load(Ordering::Relaxed);
-                let next_active = (current_active + 1) & CANVAS_BUFFER_POOL_MASK;
-
-                self.canvas.snapshot_to_pool(next_active);
-
-                // Compress the snapshot
-                unsafe {
-                    let src = &crate::canvas::BUFFER_POOL[next_active].data;
-                    let dst = &mut crate::canvas::COMPRESSED_BUFFER_POOL[next_active].data;
-                    let compressed_len = rle_compress(src, dst);
-                    crate::canvas::COMPRESSED_LENS[next_active] = compressed_len;
-                }
-
-                crate::canvas::ACTIVE_INDEX.store(next_active, Ordering::Release);
-
-                last_broadcast_time = now;
+            let now = Instant::now();
+            if now - last_broadcast >= self.broadcast_interval {
+                self.publisher.publish(&mut self.canvas);
+                last_broadcast = now;
             }
 
             std::hint::spin_loop();

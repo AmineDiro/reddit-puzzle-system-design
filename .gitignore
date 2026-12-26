@@ -4,3 +4,5 @@
 
 test_results/*
 bench_results/*
+__pycache__/
+.DS_Store

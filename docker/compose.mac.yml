@@ -1,0 +1,26 @@
+# Load generators only, for a server on another machine. From the repository root:
+#   SERVER=<ip>:4433 docker compose -f docker/compose.mac.yml up --build
+
+name: canvas-loadgen
+
+x-worker-config: &worker-base
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+    target: loadgen
+  security_opt:
+    - seccomp=./seccomp-io-uring.json
+  ulimits:
+    nofile: 1048576
+    memlock: -1
+  volumes:
+    - ../test_results:/metrics
+
+services:
+  worker_1:
+    <<: *worker-base
+    command: ["./loadgen", "--target", "${SERVER:?set SERVER to ip:port}", "--clients", "40000", "--id", "worker_1", "--max-conn-jitter", "10000", "--min-pixel-wait", "40", "--max-pixel-wait", "40"]
+
+  worker_2:
+    <<: *worker-base
+    command: ["./loadgen", "--target", "${SERVER:?set SERVER to ip:port}", "--clients", "40000", "--id", "worker_2", "--max-conn-jitter", "10000", "--min-pixel-wait", "40", "--max-pixel-wait", "40"]
