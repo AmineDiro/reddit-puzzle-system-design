@@ -15,6 +15,9 @@ for rule in $(ethtool -n "$card" | awk '/^Filter:/ { print $2 }'); do
     ethtool -N "$card" delete "$rule"
 done
 ethtool -L "$card" combined "$workers"
+# Fewer places than NIC_FRAMES, or the card always asks for more frames. And
+# short lists stay in the cache.
+ethtool -G "$card" rx 2048 tx 1024
 
 # By itself the card uses only 16 queues. Rules on the lowest 10 bits of the
 # player's port reach all of them, evenly. In a mask, ones mean: ignore.
