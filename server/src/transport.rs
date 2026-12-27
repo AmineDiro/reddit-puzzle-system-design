@@ -6,6 +6,7 @@ use crate::const_settings::{
     QUIC_INITIAL_MAX_STREAM_DATA_UNI, QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
 use crate::master::PixelWrite;
+use crate::packet::Link;
 use crate::updates::{Update, merge};
 use quiche::RecvInfo;
 use rand::Rng;
@@ -195,11 +196,13 @@ impl TransportState {
         buf: &mut [u8],
         peer: SocketAddr,
         local: SocketAddr,
+        link: Link,
     ) -> Option<(u32, &[PixelWrite])> {
         let hdr = quiche::Header::from_slice(buf, quiche::MAX_CONN_ID_LEN).ok()?;
 
         let user_id = self.find_or_accept(&hdr.dcid, hdr.ty, local, peer)?;
         let session = self.connections.get_mut(user_id)?;
+        session.link = link;
         let scratch = &mut self.pixels_scratch;
 
         let recv_info = RecvInfo {
@@ -291,7 +294,7 @@ mod tests {
     ) {
         let mut buf = [0; 1500];
         while let Ok((len, _)) = conn.send(&mut buf) {
-            server.handle_incoming(&mut buf[..len], client, server_addr);
+            server.handle_incoming(&mut buf[..len], client, server_addr, Link::default());
         }
         for (_, session) in server.connections.iter_mut() {
             session.snapshot.advance(&mut session.conn);
@@ -348,7 +351,7 @@ mod tests {
         let mut conn = quiche::connect(None, &id, client, local, &mut server.config).unwrap();
         let mut buf = [0; 1500];
         let (len, _) = conn.send(&mut buf).unwrap();
-        server.handle_incoming(&mut buf[..len], client, local);
+        server.handle_incoming(&mut buf[..len], client, local, Link::default());
         assert_eq!((server.connections.len(), server.refused_packets), (3, 1));
     }
 

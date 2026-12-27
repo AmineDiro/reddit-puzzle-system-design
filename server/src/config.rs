@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 pub const USAGE: &str = "\
 Usage: server [options]
+  -i, --interface NAME     network card (default: eth0)
   -w, --workers N          network worker threads (default: cores - 1)
       --max-clients N      clients per worker; more are refused (default: 65536)
       --stats-dir DIR      export counters as CSV into DIR
@@ -16,6 +17,7 @@ Usage: server [options]
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub interface: String,
     pub workers: Option<usize>,
     /// Per worker.
     pub max_clients: usize,
@@ -27,6 +29,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            interface: "eth0".into(),
             workers: None,
             max_clients: MAX_CONNECTIONS_PER_WORKER,
             stats_dir: None,
@@ -43,7 +46,8 @@ impl Config {
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or(format!("{flag} needs a value"));
             match flag.as_str() {
-                "-w" | "--workers" => config.workers = Some(number(&flag, &value()?, 1, 1024)?),
+                "-i" | "--interface" => config.interface = value()?,
+                "-w" | "--workers" => config.workers = Some(number(&flag, &value()?, 1, 64)?),
                 "--max-clients" => {
                     config.max_clients = number(&flag, &value()?, 1, MAX_CONNECTIONS_PER_WORKER)?
                 }
@@ -80,8 +84,9 @@ mod tests {
     fn parses_options() {
         assert_eq!(parse(""), Ok(Config::default()));
         let config =
-            parse("-w 5 --max-clients 9000 --cooldown-secs 10 --stats-dir /tmp/x --broadcast-interval-ms 250")
+            parse("-i eno1 -w 5 --max-clients 9000 --cooldown-secs 10 --stats-dir /tmp/x --broadcast-interval-ms 250")
                 .unwrap();
+        assert_eq!(config.interface, "eno1");
         assert_eq!(config.workers, Some(5));
         assert_eq!(config.max_clients, 9000);
         assert_eq!(config.cooldown_secs, 10);

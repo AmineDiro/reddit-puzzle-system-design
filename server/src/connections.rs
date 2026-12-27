@@ -3,6 +3,7 @@
 //! One hash lookup turns the id in a packet into a slot. Everything else,
 //! including the passes over all connections, uses the slots directly.
 
+use crate::packet::Link;
 use crate::snapshot::SnapshotSender;
 use quiche::Connection;
 use rustc_hash::FxHashMap;
@@ -11,6 +12,8 @@ use std::time::Instant;
 
 pub struct Session {
     pub conn: Connection,
+    /// How to reach the client.
+    pub link: Link,
     pub snapshot: SnapshotSender,
     /// The client misses the deltas from this number on.
     pub missing: Option<u32>,
@@ -68,6 +71,7 @@ impl Connections {
         }
         let session = Some(Box::new(Session {
             conn,
+            link: Link::default(),
             snapshot: SnapshotSender::default(),
             missing: None,
             greeted: false,

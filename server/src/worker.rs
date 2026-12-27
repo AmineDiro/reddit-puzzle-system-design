@@ -1,133 +1,32 @@
+//! A worker owns one queue of the network card and all players whose packets
+//! arrive there. Linux only.
+
 use crate::config::Config;
 use crate::const_settings::{
-    DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN,
-    PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP,
-    TIMER_CHECK_INTERVAL, TX_CAPACITY, WORKER_MAX_WAIT_MS, WORKER_WAIT_FOR,
+    DGRAM_MAX_SEND_SIZE, TIMER_CHECK_INTERVAL, WORKER_MAX_WAIT, WORKER_WAIT_FOR,
 };
 use crate::master::PixelWrite;
+use crate::nic::{Filter, Nic};
+use crate::packet;
 use crate::paint::{Outcome, PaintGate};
 use crate::spsc::SpscRingBuffer;
 use crate::stats::WorkerStats;
 use crate::transport::TransportState;
 use crate::updates::UpdateLog;
-#[cfg(target_os = "linux")]
-use io_uring::{IoUring, opcode, types};
-use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::unix::io::AsRawFd;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-pub struct TxItem {
-    pub buf: [u8; DGRAM_MAX_SEND_SIZE],
-    pub addr: libc::sockaddr_in,
-    pub iov: libc::iovec,
-    pub msghdr: libc::msghdr,
-}
 
 pub struct WorkerCore {
     master_queue: Arc<SpscRingBuffer<PixelWrite>>,
     gate: PaintGate,
-    port: u16,
-    buffer_slab: Vec<u8>,
     transport: TransportState,
-    framing: Framing,
     updates: Arc<UpdateLog>,
     last_version: u64,
-    tx_items: Box<[TxItem]>,
-    tx_free_indices: Vec<usize>,
-    msghdr: Box<libc::msghdr>,
     stats: Arc<WorkerStats>,
 }
 
-unsafe impl Send for WorkerCore {}
-unsafe impl Sync for WorkerCore {}
-
-pub struct RecvMsgFrame<'a> {
-    pub peer_addr: SocketAddr,
-    pub local_addr: SocketAddr,
-    pub payload: &'a mut [u8],
-}
-
-pub struct Framing {
-    local_port: u16,
-}
-
-impl Framing {
-    pub fn new(local_port: u16) -> Self {
-        Self { local_port }
-    }
-
-    /// Split a buffer filled by `RecvMsgMulti`. Returns `None` for a datagram
-    /// that did not fit into the buffer.
-    pub fn parse<'a>(&self, buf: &'a mut [u8]) -> Option<RecvMsgFrame<'a>> {
-        // Layout of RecvMsgMulti buffer:
-        // 16 bytes: io_uring_recvmsg_out
-        // namelen (padded to msghdr.msg_namelen): peer address
-        // controllen (padded to msghdr.msg_controllen): ancillary data (IP_PKTINFO)
-        // payloadlen: the actual data
-
-        let namelen = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
-        let controllen = u32::from_ne_bytes(buf[4..8].try_into().unwrap()) as usize;
-        let payloadlen = u32::from_ne_bytes(buf[8..12].try_into().unwrap()) as usize;
-
-        // Constants matching WorkerCore msghdr configuration
-        let msg_namelen_cap = std::mem::size_of::<libc::sockaddr_in>(); // 16
-        let msg_controllen_cap = MSG_CONTROL_LEN;
-
-        let name_pos = 16;
-        let control_pos = name_pos + msg_namelen_cap;
-        let payload_pos = control_pos + msg_controllen_cap;
-
-        // 1. Extract Peer Address
-        let peer_addr =
-            if namelen >= std::mem::size_of::<libc::sockaddr_in>() && namelen <= msg_namelen_cap {
-                let sin: libc::sockaddr_in =
-                    unsafe { std::ptr::read_unaligned(buf[name_pos..].as_ptr() as *const _) };
-                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                let port = u16::from_be(sin.sin_port);
-                SocketAddr::V4(SocketAddrV4::new(ip, port))
-            } else {
-                "127.0.0.1:0".parse().unwrap()
-            };
-
-        // 2. Extract Local Address (Destination IP) from IP_PKTINFO
-        let mut local_ip = Ipv4Addr::UNSPECIFIED;
-        if controllen > 0 && controllen <= msg_controllen_cap {
-            let mut cmsg_pos = control_pos;
-            let cmsg_end = control_pos + controllen;
-            while cmsg_pos + std::mem::size_of::<libc::cmsghdr>() <= cmsg_end {
-                let cmsg: libc::cmsghdr =
-                    unsafe { std::ptr::read_unaligned(buf[cmsg_pos..].as_ptr() as *const _) };
-                if cmsg.cmsg_level == libc::IPPROTO_IP && cmsg.cmsg_type == libc::IP_PKTINFO {
-                    let info: libc::in_pktinfo = unsafe {
-                        std::ptr::read_unaligned(buf[cmsg_pos + 16..].as_ptr() as *const _)
-                    };
-                    local_ip = Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr));
-                    break;
-                }
-                let len = (cmsg.cmsg_len as usize + 7) & !7;
-                if len == 0 {
-                    break;
-                }
-                cmsg_pos += len;
-            }
-        }
-        let local_addr = SocketAddr::V4(SocketAddrV4::new(local_ip, self.local_port));
-
-        // The kernel reports the full length even if it had to truncate.
-        let payload = buf.get_mut(payload_pos..)?.get_mut(..payloadlen)?;
-
-        Some(RecvMsgFrame {
-            peer_addr,
-            local_addr,
-            payload,
-        })
-    }
-}
-
 /// Classify the outcome of queueing one datagram on a connection.
-#[cfg(target_os = "linux")]
 fn count_enqueue(stats: &WorkerStats, result: quiche::Result<()>) {
     match result {
         Ok(()) => stats.dgram_enqueued.inc(),
@@ -137,153 +36,23 @@ fn count_enqueue(stats: &WorkerStats, result: quiche::Result<()>) {
     }
 }
 
-/// Submit pending entries and sleep until `WORKER_WAIT_FOR` completions are
-/// there, but no longer than `WORKER_MAX_WAIT_MS`.
-#[cfg(target_os = "linux")]
-fn submit_and_wait(ring: &IoUring) {
-    let timeout = types::Timespec::new().nsec(WORKER_MAX_WAIT_MS * 1_000_000);
-    let args = types::SubmitArgs::new().timespec(&timeout);
-    match ring.submitter().submit_with_args(WORKER_WAIT_FOR, &args) {
-        Ok(_) => {}
-        // Time is up, a signal, or completions to reap first: carry on.
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ETIME | libc::EINTR | libc::EBUSY)
-            ) => {}
-        Err(e) => panic!("io_uring wait failed: {e}"),
-    }
-}
-
 impl WorkerCore {
     pub fn new(
         master_queue: Arc<SpscRingBuffer<PixelWrite>>,
         updates: Arc<UpdateLog>,
-        port: u16,
         config: &Config,
         stats: Arc<WorkerStats>,
     ) -> Self {
-        let mut tx_items = Vec::with_capacity(TX_CAPACITY);
-        let mut tx_free_indices = Vec::with_capacity(TX_CAPACITY);
-        for i in 0..TX_CAPACITY {
-            // SAFETY: TxItem is a plain-data struct (no padding that must be
-            // non-zero, no Drop impl). Using zeroed() avoids constructing the
-            // ~1,600-byte struct as a stack temporary before moving it into the
-            // Vec, which causes a stack overflow in debug builds (65,536 iters
-            // × ~1,600 bytes each quickly exhausts the 8 MB main-thread stack).
-            tx_items.push(unsafe { std::mem::zeroed::<TxItem>() });
-            tx_free_indices.push(i);
-        }
-
         Self {
             master_queue,
             gate: PaintGate::new(config.cooldown_secs),
-            port,
-            buffer_slab: vec![0; PKT_BUF_SIZE * (IO_URING_NUM_BUFFERS as usize)],
             transport: TransportState::new(config.max_clients),
-            framing: Framing::new(port),
             updates,
             last_version: 0,
-            tx_items: tx_items.into_boxed_slice(),
-            tx_free_indices,
-            msghdr: Box::new(unsafe {
-                let mut msghdr: libc::msghdr = std::mem::zeroed();
-                msghdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
-                msghdr.msg_controllen = MSG_CONTROL_LEN as _; // Enough for IP_PKTINFO
-                msghdr
-            }),
             stats,
         }
     }
 
-    pub fn run(mut self, core_id: usize) {
-        if core_affinity::set_for_current(core_affinity::CoreId { id: core_id }) {
-            // pinned
-        }
-
-        #[cfg(target_os = "linux")]
-        self.run_linux();
-
-        #[cfg(not(target_os = "linux"))]
-        println!("Worker core only supported via io_uring on Linux.");
-    }
-
-    #[cfg(target_os = "linux")]
-    fn setup_socket(&self) -> Socket {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        unsafe {
-            let opt: libc::c_int = 1;
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_REUSEPORT,
-                &opt as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                &opt as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-
-        unsafe {
-            let opt: libc::c_int = 1;
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_PKTINFO,
-                &opt as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-
-        let addr: std::net::SocketAddr = format!("0.0.0.0:{}", self.port).parse().unwrap();
-
-        // Increase Kernel UDP buffers
-        socket.set_recv_buffer_size(SOCKET_RECV_BUF_SIZE).unwrap();
-        socket.set_send_buffer_size(SOCKET_SEND_BUF_SIZE).unwrap();
-
-        socket.bind(&addr.into()).unwrap();
-        socket
-    }
-
-    #[cfg(target_os = "linux")]
-    fn setup_io_uring(&self) -> IoUring {
-        IoUring::builder()
-            // io_uring will interrupt a task running in userspace when a completion event comes in
-            // for most other use cases, setting this flag will improve performance
-            .setup_coop_taskrun()
-            // only one thread will be submitting requests
-            .setup_single_issuer()
-            // the kernel wakes us once for all packets, not once for each
-            .setup_defer_taskrun()
-            .build(IO_URING_SQ_DEPTH)
-            .expect("Failed to create io_uring")
-    }
-
-    #[cfg(target_os = "linux")]
-    fn provide_initial_buffers(&mut self, ring: &mut IoUring) {
-        let provide_bufs_sqe = opcode::ProvideBuffers::new(
-            self.buffer_slab.as_mut_ptr(),
-            PKT_BUF_SIZE as i32,
-            IO_URING_NUM_BUFFERS as u16,
-            IO_URING_BGID,
-            0,
-        )
-        .build()
-        .user_data(0);
-
-        unsafe {
-            ring.submission().push(&provide_bufs_sqe).unwrap();
-        }
-        ring.submit_and_wait(1).unwrap();
-        ring.completion().next();
-    }
-
-    #[cfg(target_os = "linux")]
     fn handle_tick(&mut self, now: Instant, last_tick: &mut Instant) {
         // A stalled worker may have missed several ticks: catch up on all.
         let seconds = (now - *last_tick).as_secs();
@@ -293,8 +62,7 @@ impl WorkerCore {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn handle_broadcast(&mut self, ring: &mut IoUring, fd_types: types::Fd) {
+    fn handle_broadcast(&mut self, nic: &mut Nic) {
         let news = self.updates.since(self.last_version);
         let Some(latest) = news.last() else {
             return;
@@ -319,7 +87,7 @@ impl WorkerCore {
                 for datagram in &datagrams {
                     count_enqueue(&self.stats, session.conn.dgram_send(datagram));
                 }
-                if !self.send_packets(ring, fd_types, slot) {
+                if !self.send_packets(nic, slot) {
                     self.transport.connections.mark_ready(slot);
                 }
             }
@@ -342,22 +110,18 @@ impl WorkerCore {
         }
     }
 
-    /// Handle the datagram in a receive buffer.
-    #[cfg(target_os = "linux")]
-    fn handle_datagram(&mut self, buffer_id: u16) {
-        let offset = (buffer_id as usize) * PKT_BUF_SIZE;
-        let buf = &mut self.buffer_slab[offset..offset + PKT_BUF_SIZE];
-        let Some(frame) = self.framing.parse(buf) else {
+    fn handle_packet(&mut self, frame: &mut [u8]) {
+        let Some(packet) = packet::parse(frame) else {
             self.stats.rx_errors.inc();
             return;
         };
         self.stats.udp_rx_packets.inc();
-        self.stats.udp_rx_bytes.add(frame.payload.len() as u64);
+        self.stats.udp_rx_bytes.add(packet.payload.len() as u64);
 
         let waiting = self.transport.awaiting_snapshot.len();
         let paints =
             self.transport
-                .handle_incoming(frame.payload, frame.peer_addr, frame.local_addr);
+                .handle_incoming(packet.payload, packet.from, packet.to, packet.link);
         if let Some((user_id, pixels)) = paints {
             for &pixel in pixels {
                 self.stats.pixels_received.inc();
@@ -374,101 +138,43 @@ impl WorkerCore {
         }
     }
 
-    /// Give a receive buffer back to the kernel.
-    #[cfg(target_os = "linux")]
-    fn return_buffer(&mut self, ring: &mut IoUring, buffer_id: u16) {
-        let offset = (buffer_id as usize) * PKT_BUF_SIZE;
-        let sqe = opcode::ProvideBuffers::new(
-            self.buffer_slab[offset..].as_mut_ptr(),
-            PKT_BUF_SIZE as i32,
-            1,
-            IO_URING_BGID,
-            buffer_id,
-        )
-        .build()
-        .user_data(0);
-        Self::push_sqe(ring, &sqe);
-    }
-
-    /// Receive datagrams until the kernel ends the operation.
-    #[cfg(target_os = "linux")]
-    fn start_receiving(&mut self, ring: &mut IoUring, fd: types::Fd) {
-        let sqe = opcode::RecvMsgMulti::new(fd, self.msghdr.as_ref() as *const _, IO_URING_BGID)
-            .build()
-            .user_data(TAG_INCOMING_UDP);
-        Self::push_sqe(ring, &sqe);
-    }
-
-    /// Queue a submission entry, submitting the pending ones if there is no room.
-    #[cfg(target_os = "linux")]
-    fn push_sqe(ring: &mut IoUring, sqe: &io_uring::squeue::Entry) {
-        // SAFETY: entries only point into `buffer_slab`, `msghdr` and
-        // `tx_items`, heap memory that outlives the ring and never moves. A TX
-        // item is not reused before its completion.
-        while unsafe { ring.submission().push(sqe) }.is_err() {
-            ring.submit().expect("io_uring submission failed");
-        }
-    }
-
     /// Send what the connections in the ready queue have. Whoever is blocked
     /// by congestion control comes back with the next acknowledgement or
-    /// timeout; whoever finds no free TX slot stays first in the queue.
-    #[cfg(target_os = "linux")]
-    fn flush_outgoing(&mut self, ring: &mut IoUring, fd_types: types::Fd) {
+    /// timeout; whoever finds no free frame stays first in the queue.
+    fn flush_outgoing(&mut self, nic: &mut Nic) {
         while let Some(slot) = self.transport.connections.next_ready() {
-            if !self.send_packets(ring, fd_types, slot) {
+            if !self.send_packets(nic, slot) {
                 self.transport.connections.not_done(slot);
                 return;
             }
         }
     }
 
-    /// Send everything one connection has to send. Returns false if the TX
-    /// slots ran out before that.
-    #[cfg(target_os = "linux")]
-    fn send_packets(&mut self, ring: &mut IoUring, fd_types: types::Fd, slot: u32) -> bool {
+    /// Send everything one connection has to send. Returns false if the frames
+    /// ran out before that.
+    fn send_packets(&mut self, nic: &mut Nic, slot: u32) -> bool {
         let Some(session) = self.transport.connections.get_mut(slot) else {
             return true;
         };
         session.snapshot.advance(&mut session.conn);
+        let start = session.link.headers();
         loop {
-            let Some(idx) = self.tx_free_indices.pop() else {
+            let Some(mut frame) = nic.frame() else {
                 self.stats.tx_pool_exhausted.inc();
                 return false;
             };
-            let item = &mut self.tx_items[idx];
-            match session.conn.send(&mut item.buf) {
-                Ok((len, send_info)) => {
-                    let dest_addr = match send_info.to {
-                        SocketAddr::V4(v4) => v4,
-                        _ => {
-                            self.tx_free_indices.push(idx);
-                            continue;
-                        }
+            let room = &mut frame[start..start + DGRAM_MAX_SEND_SIZE];
+            match session.conn.send(room) {
+                Ok((len, info)) => {
+                    let (SocketAddr::V4(from), SocketAddr::V4(to)) = (info.from, info.to) else {
+                        unreachable!("the filter only lets IPv4 through");
                     };
-
-                    item.addr.sin_family = libc::AF_INET as u16;
-                    item.addr.sin_port = dest_addr.port().to_be();
-                    item.addr.sin_addr.s_addr = u32::from(dest_addr.ip().clone()).to_be();
-
-                    item.iov.iov_base = item.buf.as_mut_ptr() as *mut _;
-                    item.iov.iov_len = len as _;
-
-                    item.msghdr.msg_name = &mut item.addr as *mut _ as *mut _;
-                    item.msghdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
-                    item.msghdr.msg_iov = &mut item.iov;
-                    item.msghdr.msg_iovlen = 1;
-
-                    let send_sqe = opcode::SendMsg::new(fd_types, &item.msghdr)
-                        .build()
-                        .user_data(TAG_OUTGOING_UDP | ((idx as u64) << 8));
-
-                    Self::push_sqe(ring, &send_sqe);
+                    nic.send(frame, len, &session.link, from, to);
                     self.stats.udp_tx_packets.inc();
                     self.stats.udp_tx_bytes.add(len as u64);
                 }
-                Err(_e) => {
-                    self.tx_free_indices.push(idx);
+                Err(_) => {
+                    nic.unused(frame);
                     break;
                 }
             }
@@ -479,13 +185,13 @@ impl WorkerCore {
         true
     }
 
-    #[cfg(target_os = "linux")]
-    fn maintain_connections(&mut self, now: Instant, last_check: &mut Instant) {
+    fn maintain_connections(&mut self, nic: &Nic, now: Instant, last_check: &mut Instant) {
         if now - *last_check >= TIMER_CHECK_INTERVAL {
             self.transport.connections.run_timers(now);
             self.stats
                 .connections
                 .set(self.transport.connections.len() as u64);
+            self.stats.rx_buffers_exhausted.set(nic.lost());
             self.stats
                 .datagrams_malformed
                 .set(self.transport.malformed_datagrams);
@@ -497,132 +203,36 @@ impl WorkerCore {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn process_pending_cqes(
-        &mut self,
-        ring: &mut IoUring,
-        fd_types: types::Fd,
-        pending_cqes: &[(u64, i32, u32)],
-    ) {
-        for &(user_data, result, flags) in pending_cqes {
-            if user_data & 0xFF == TAG_OUTGOING_UDP {
-                let idx = (user_data >> 8) as usize;
-                self.tx_free_indices.push(idx);
-                if result < 0 {
-                    self.stats.tx_errors.inc();
-                }
-            } else if user_data == TAG_INCOMING_UDP {
-                match result {
-                    // The buffer goes back whatever its content was.
-                    0.. => {
-                        if let Some(id) = io_uring::cqueue::buffer_select(flags) {
-                            self.handle_datagram(id);
-                            self.return_buffer(ring, id);
-                        }
-                    }
-                    _ if result == -libc::ENOBUFS => self.stats.rx_buffers_exhausted.inc(),
-                    _ => self.stats.rx_errors.inc(),
-                }
-                // Errors, but also some successful completions, are the last one.
-                if !io_uring::cqueue::more(flags) {
-                    self.start_receiving(ring, fd_types);
-                }
-            }
+    /// Serve the players of one queue, on one core.
+    pub fn run(mut self, core_id: usize, filter: &Filter, queue: u32) {
+        core_affinity::set_for_current(core_affinity::CoreId { id: core_id });
+        let mut nic = Nic::open(filter, queue).unwrap_or_else(|e| {
+            eprintln!("Cannot open queue {queue} of the network card: {e}");
+            std::process::exit(1);
+        });
+        if queue == 0 {
+            println!("Zero copy: {}", nic.is_zero_copy());
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn run_linux(&mut self) {
-        let mut ring = self.setup_io_uring();
-        let socket = self.setup_socket();
-        let fd = socket.as_raw_fd();
-
-        self.provide_initial_buffers(&mut ring);
-
-        let fd_types = types::Fd(fd);
-        self.start_receiving(&mut ring, fd_types);
-        ring.submit().unwrap();
 
         let mut last_tick = Instant::now();
         let mut last_check = last_tick;
-
-        // Allocate once outside the loop — avoids a ~1 MB stack frame (Box::new
-        // builds the array on the stack before moving it to the heap) every tick.
-        let mut pending_cqes: Vec<(u64, i32, u32)> = Vec::with_capacity(u16::MAX as usize);
-
         loop {
-            submit_and_wait(&ring);
             let now = Instant::now();
-
-            // NOTE: handle evicting users from cooldown and cleans up current cooldown array
             self.handle_tick(now, &mut last_tick);
-            self.handle_broadcast(&mut ring, fd_types);
-
-            // Every completion owns a receive buffer or a TX slot: dropping one
-            // would leak it.
-            pending_cqes.clear();
-            pending_cqes.extend(
-                ring.completion()
-                    .map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())),
-            );
-
-            self.process_pending_cqes(&mut ring, fd_types, &pending_cqes);
-
-            // orer important here.
-            // we first broadcast to all *established* connections, then we flush the pending sqes.
-            // new connections accepted (but not yet established) will not receive the broadcast.
-            // We accept them in process_pending_cqes and send ACK from server here
-            self.flush_outgoing(&mut ring, fd_types);
-            self.maintain_connections(now, &mut last_check);
+            // First everybody who is connected, then the answers to new ones.
+            self.handle_broadcast(&mut nic);
+            let received = nic.receive();
+            while let Some(mut packet) = nic.take() {
+                self.handle_packet(&mut packet);
+                nic.done(packet);
+            }
+            self.flush_outgoing(&mut nic);
+            nic.flush();
+            self.maintain_connections(&nic, now, &mut last_check);
+            // The card goes on without us, so nothing has to wake us up.
+            if received < WORKER_WAIT_FOR {
+                std::thread::sleep(WORKER_MAX_WAIT);
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const HEADER: usize = 16 + 16 + MSG_CONTROL_LEN;
-
-    /// A receive buffer as the kernel fills it, without address or control data.
-    fn buffer(payload_len: u32) -> Vec<u8> {
-        let mut buf = vec![7; PKT_BUF_SIZE];
-        buf[..16].fill(0);
-        buf[8..12].copy_from_slice(&payload_len.to_ne_bytes());
-        buf
-    }
-
-    #[test]
-    fn frames_are_split() {
-        let mut buf = buffer(100);
-        let frame = Framing::new(4433).parse(&mut buf).unwrap();
-        assert_eq!(frame.payload, [7; 100]);
-        assert_eq!(frame.local_addr.port(), 4433);
-    }
-
-    #[test]
-    fn oversized_datagrams_are_rejected() {
-        let framing = Framing::new(4433);
-        let room = (PKT_BUF_SIZE - HEADER) as u32;
-        assert!(framing.parse(&mut buffer(room)).is_some());
-        assert!(framing.parse(&mut buffer(room + 1)).is_none());
-        assert!(framing.parse(&mut buffer(u32::MAX)).is_none());
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod linux_tests {
-    use super::*;
-
-    #[test]
-    fn waiting_without_io_is_bounded() {
-        let ring = IoUring::new(8).unwrap();
-        let start = Instant::now();
-        for _ in 0..5 {
-            submit_and_wait(&ring);
-        }
-        let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(5 * WORKER_MAX_WAIT_MS as u64));
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 }

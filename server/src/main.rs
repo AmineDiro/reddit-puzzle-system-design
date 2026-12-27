@@ -1,14 +1,17 @@
+#[cfg(not(target_os = "linux"))]
+compile_error!("the server needs Linux; elsewhere only the tests work: cargo test -p server --lib");
+
 use server::canvas::Canvas;
 use server::config::{Config, USAGE};
-use server::const_settings::{SERVER_PORT, print_mem_footprint};
+use server::const_settings::print_mem_footprint;
 use server::master::{MasterCore, PixelWrite};
+use server::nic::Filter;
 use server::spsc::SpscRingBuffer;
 use server::stats::{self, WorkerStats};
 use server::updates::UpdateLog;
 use server::worker::WorkerCore;
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
 fn maximize_memlock() {
     unsafe {
         let rlim = libc::rlimit {
@@ -16,7 +19,7 @@ fn maximize_memlock() {
             rlim_max: libc::RLIM_INFINITY,
         };
         if libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) != 0 {
-            println!("Warning: Failed to set RLIMIT_MEMLOCK to infinity. io_uring may fail.");
+            println!("Warning: Failed to set RLIMIT_MEMLOCK to infinity. AF_XDP may fail.");
         }
     }
 }
@@ -32,12 +35,10 @@ fn create_certificates() -> Result<(), std::io::Error> {
 }
 
 fn main() {
-    #[cfg(target_os = "linux")]
     maximize_memlock();
 
     println!("Bare-metal canvas server initializing...");
 
-    let port = SERVER_PORT;
     let config = Config::parse(std::env::args().skip(1)).unwrap_or_else(|e| {
         eprintln!("{e}\n\n{USAGE}");
         std::process::exit(2);
@@ -77,6 +78,12 @@ fn main() {
         worker_cores
     );
 
+    let filter = Filter::load(&config.interface, num_workers as u32).unwrap_or_else(|e| {
+        eprintln!("Cannot use the network card {}: {e}", config.interface);
+        std::process::exit(1);
+    });
+    let filter = Arc::new(filter);
+
     print_mem_footprint(num_workers);
     let max_clients = num_workers * config.max_clients;
     println!(
@@ -99,7 +106,7 @@ fn main() {
         let stats = Arc::new(WorkerStats::default());
         worker_stats.push((stats.clone(), queue.clone()));
         workers.push((
-            WorkerCore::new(queue, updates.clone(), port, &config, stats),
+            WorkerCore::new(queue, updates.clone(), &config, stats),
             core_id,
         ));
     }
@@ -116,9 +123,10 @@ fn main() {
     // Spawn Workers
     let mut handles = Vec::new();
     for (i, (worker, core_id)) in workers.into_iter().enumerate() {
+        let filter = filter.clone();
         let handle = std::thread::Builder::new()
             .name(format!("worker-{i}"))
-            .spawn(move || worker.run(core_id))
+            .spawn(move || worker.run(core_id, &filter, i as u32))
             .expect("Failed to spawn worker");
         handles.push(handle);
     }

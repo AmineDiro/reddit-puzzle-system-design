@@ -1,0 +1,18 @@
+# The program that runs inside the network driver. Not part of the workspace: it
+# is compiled for the kernel's BPF machine. After a change, from the root:
+#   docker build -o server/src xdp-filter
+[package]
+name = "xdp-filter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aya-ebpf = "0.2.1"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]
