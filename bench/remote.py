@@ -100,11 +100,17 @@ def run(args, config, out, tune="", profile=False):
     free = [str(cpu) for cpu in range(total) if str(cpu) not in cpus[:count]]
     ssh(args.server, f"sh {HOME}/src/bench/tune.sh {args.address} {','.join(free)} {tune}")
 
+    # With AF_XDP the card restarts first.
+    extra = 25 if args.interface else 3
+    interface = f"--interface {args.interface}" if args.interface else ""
     server = start(args.server, f"""{results}
-        timeout {seconds + 3} python3 ../src/bench/sampler.py --process server --out server_system.jsonl &
-        {HUGE_PAGES} timeout {seconds + 3} taskset -c {config['server_cpus']} ../server --workers {config['server_workers']} \\
-            --stats-dir . {harness.server_args(config)} > server.log 2>&1""")
+        timeout {seconds + extra} python3 ../src/bench/sampler.py --process server --out server_system.jsonl &
+        {HUGE_PAGES} timeout {seconds + extra} taskset -c {config['server_cpus']} ../server --workers {config['server_workers']} \\
+            --stats-dir . {interface} {harness.server_args(config)} > server.log 2>&1""")
     time.sleep(3)
+    if args.interface:
+        other = ssh(args.client, f"ip -o route get {args.address}").decode().split(" src ")[1].split()[0]
+        ssh(args.server, f"cd {HOME}/results && bash ../src/bench/xdp/ready.sh {args.interface} {other}")
     client = start(args.client, f"""{results}
         timeout {seconds} sh ../src/bench/loadgen.sh ../client {args.address}:4433 . {config['processes']} \\
             loadgen "{harness.client_args(config, 1)}" """)
@@ -157,6 +163,7 @@ def machine_arguments(description):
     parser.add_argument("--processes", type=int, default=8, help="load generators, one core each")
     parser.add_argument("--measure-secs", type=int, default=15)
     parser.add_argument("--client-args", default="", help='for example "--delay-ms 20 50" for distant players')
+    parser.add_argument("--interface", default="", help="network card of an AF_XDP server, for example eno1")
     parser.add_argument("--revision", default="HEAD")
     return parser
 

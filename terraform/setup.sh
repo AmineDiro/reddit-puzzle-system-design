@@ -1,7 +1,9 @@
 #!/bin/bash
 # Runs once, when a rented machine starts: installs the tools and tunes Linux.
-# The log is in /var/log/canvas-setup.log. /root/ready appears when it is done.
+# Then it restarts the machine. /root/ready appears when all is done.
+# The log is in /var/log/canvas-setup.log.
 set -euxo pipefail
+[ ! -f /root/tune.sh ] || exit 0
 exec > /var/log/canvas-setup.log 2>&1
 
 export DEBIAN_FRONTEND=noninteractive
@@ -25,24 +27,39 @@ kernel.kptr_restrict = 0
 CONF
 sysctl -p /etc/sysctl.d/99-canvas.conf
 
+# These settings are lost at a restart, so they run each time.
+cat > /root/tune.sh <<'TUNE'
+#!/bin/bash
+set -x
 for card in /sys/class/net/*/device; do
     card=$(basename "$(dirname "$card")")
     # Room for a whole round of packets: all workers send at the same moment.
-    ethtool -G "$card" rx 8192 tx 4096 || ethtool -G "$card" rx 4096 tx 4096 || true
+    ethtool -G "$card" rx 8192 tx 4096 || ethtool -G "$card" rx 4096 tx 4096
     # Spread packets over all cores by port. Intel cards look only at the
     # address, so one core would get everything between two machines.
-    ethtool -N "$card" rx-flow-hash udp4 sdfn || true
+    ethtool -N "$card" rx-flow-hash udp4 sdfn
 done
-
-# Do not track game packets in the firewall.
-iptables -t raw -A PREROUTING -p udp --dport 4433 -j NOTRACK
-iptables -t raw -A PREROUTING -p udp --sport 4433 -j NOTRACK
-iptables -t raw -A OUTPUT -p udp --dport 4433 -j NOTRACK
-iptables -t raw -A OUTPUT -p udp --sport 4433 -j NOTRACK
-
 # Full CPU speed, where the machine lets us choose.
 for governor in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
     if [ -w "$governor" ]; then echo performance > "$governor"; fi
 done
-
 touch /root/ready
+TUNE
+cat > /etc/systemd/system/canvas-tune.service <<'UNIT'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/tune.sh
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl enable canvas-tune.service
+
+# The card may use all memory directly. Otherwise Linux must allow and forbid
+# each packet's memory, which costs CPU time.
+echo 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0 iommu=pt"' \
+    > /etc/default/grub.d/zz-canvas.cfg
+update-grub
+systemd-run --on-active=5 systemctl reboot

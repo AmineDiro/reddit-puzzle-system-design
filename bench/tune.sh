@@ -41,7 +41,7 @@ fi
 for tuning in "$@"; do
     case $tuning in
         irq) interrupts_on "$cpus" ;;
-        coalesce) wait_for_interrupts 100 ;;
+        coalesce*) usecs=${tuning#coalesce}; wait_for_interrupts "${usecs:-100}" ;;
         hugepages) echo always > "$huge_pages" ;;
         *) echo "unknown tuning: $tuning" >&2; exit 1 ;;
     esac
