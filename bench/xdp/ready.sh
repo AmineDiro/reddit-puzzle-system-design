@@ -1,6 +1,7 @@
 #!/bin/bash
 # After the AF_XDP server has started on a real card: wait until the link is
-# back, then let each core handle the interrupts of its own worker's queue.
+# back, spread the players over all queues, and let each core handle the
+# interrupts of its own worker's queue.
 # usage: ready.sh <card> <address of the other machine>
 set -eu
 card=$1 other=$2
@@ -9,6 +10,15 @@ for _ in $(seq 40); do
     sleep 0.5
 done
 grep -q "Zero copy: true" server.log || { echo "no zero copy:"; tail -5 server.log; exit 1; }
+
+# By itself the card uses only 16 queues. Rules on the lowest 10 bits of the
+# player's port reach all of them, evenly. In a mask, ones mean: ignore.
+workers=$(cat /proc/"$(pgrep -x server)"/task/*/comm | grep -c '^worker-')
+for port in $(seq 0 1023); do
+    ethtool -N "$card" flow-type udp4 src-port "$port" m 0xfc00 dst-port 4433 \
+        action $((port % workers)) loc "$port" > /dev/null
+done
+
 for task in /proc/"$(pgrep -x server)"/task/*; do
     name=$(cat "$task/comm")
     case $name in worker-*) ;; *) continue ;; esac
