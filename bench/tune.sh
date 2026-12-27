@@ -29,6 +29,12 @@ wait_for_interrupts() { # microseconds; "normal" for what the card had at first
     done
 }
 
+# This one also changes the CPU speed.
+systemctl stop tuned 2> /dev/null || true
+for governor in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    [ ! -w "$governor" ] || echo performance > "$governor"
+done
+
 huge_pages=/sys/kernel/mm/transparent_hugepage/enabled
 if [ -n "$nics" ]; then
     # irqbalance would move the interrupts again.
