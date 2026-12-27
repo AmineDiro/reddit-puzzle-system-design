@@ -5,6 +5,7 @@ use crate::const_settings::{
     QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
     QUIC_INITIAL_MAX_STREAM_DATA_UNI, QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
+use crate::hot_lines;
 use crate::master::PixelWrite;
 use crate::packet::Link;
 use crate::updates::{Update, merge};
@@ -101,6 +102,18 @@ impl TransportState {
         let conn = quiche::accept(&id, None, local, peer, &mut self.config).ok()?;
         self.connections
             .insert(conn, [scid.to_vec(), dcid.to_vec()])
+    }
+
+    /// Start to load the session that a packet belongs to into the cache.
+    #[inline]
+    pub fn prefetch(&self, payload: &[u8]) {
+        // A short header: one byte, then the id that we chose.
+        if let Some(id) = payload.get(1..1 + quiche::MAX_CONN_ID_LEN)
+            && payload[0] & 0x80 == 0
+            && let Some(slot) = self.connections.find(id)
+        {
+            self.connections.prefetch(slot, hot_lines::RECEIVE);
+        }
     }
 
     /// The user a packet belongs to; an initial packet may bring a new one.

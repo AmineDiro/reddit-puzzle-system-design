@@ -18,6 +18,7 @@ use crate::updates::{Update, UpdateLog};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use xdp::Packet;
 
 pub struct WorkerCore {
     master_queue: Arc<SpscRingBuffer<PixelWrite>>,
@@ -161,12 +162,23 @@ impl WorkerCore {
     /// Handle all packets that have arrived. Returns how many.
     fn receive(&mut self, nic: &mut Nic) -> usize {
         let count = nic.receive();
-        while let Some(mut packet) = nic.take() {
+        // While we handle one packet, the session of the next one is loaded.
+        let mut next = self.take(nic);
+        while let Some(mut packet) = next {
+            next = self.take(nic);
             self.handle_packet(&mut packet);
             nic.done(packet);
         }
         nic.refill();
         count
+    }
+
+    fn take(&self, nic: &mut Nic) -> Option<Packet> {
+        let mut packet = nic.take()?;
+        if let Some(received) = packet::parse(&mut packet) {
+            self.transport.prefetch(received.payload);
+        }
+        Some(packet)
     }
 
     fn handle_packet(&mut self, frame: &mut [u8]) {
