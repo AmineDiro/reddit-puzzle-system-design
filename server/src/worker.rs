@@ -6,6 +6,7 @@ use crate::const_settings::{
     DGRAM_MAX_SEND_SIZE, TIMER_CHECK_INTERVAL, WORKER_MAX_WAIT, WORKER_SEND_AT_ONCE,
     WORKER_WAIT_FOR,
 };
+use crate::hot_lines;
 use crate::master::PixelWrite;
 use crate::nic::{Filter, Nic};
 use crate::packet;
@@ -114,6 +115,9 @@ impl WorkerCore {
             // Queue and send in one visit, while the CPU has the connection in
             // its cache.
             for slot in round.next..end {
+                self.transport
+                    .connections
+                    .prefetch(slot + 1, hot_lines::SEND);
                 let Some(session) = self.transport.connections.get_mut(slot) else {
                     continue;
                 };

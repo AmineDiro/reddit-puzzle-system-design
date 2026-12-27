@@ -8,8 +8,10 @@ use crate::snapshot::SnapshotSender;
 use quiche::Connection;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::Instant;
 
+#[repr(align(64))]
 pub struct Session {
     pub conn: Connection,
     /// How to reach the client.
@@ -109,6 +111,25 @@ impl Connections {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (u32, &mut Session)> {
         let slots = self.slots.iter_mut().enumerate();
         slots.filter_map(|(slot, session)| Some((slot as u32, session.as_deref_mut()?)))
+    }
+
+    /// Start to load a session into the cache. The CPU goes on meanwhile.
+    #[inline]
+    pub fn prefetch(&self, slot: u32, lines: &[Range<usize>]) {
+        let Some(Some(session)) = self.slots.get(slot as usize) else {
+            return;
+        };
+        let start: *const Session = &**session;
+        for line in lines.iter().cloned().flatten() {
+            // SAFETY: a prefetch never fails, whatever the address.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                _mm_prefetch::<_MM_HINT_T0>(start.cast::<i8>().wrapping_add(line * 64))
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (start, line);
+        }
     }
 
     /// Something happened that may make a connection send: a packet from the
