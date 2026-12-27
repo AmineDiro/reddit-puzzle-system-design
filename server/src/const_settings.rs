@@ -136,9 +136,14 @@ pub const IO_URING_SQ_DEPTH: u32 = {
     1u32 << (u32::BITS - ((target as u32) - 1).leading_zeros())
 };
 
-/// Longest a worker sleeps without I/O (milliseconds). Bounds how late
-/// broadcasts, cooldown ticks and QUIC timeouts run on a quiet worker.
-pub const WORKER_MAX_WAIT_MS: u32 = 10;
+/// A worker wakes up when this many packets have arrived. The acknowledgements
+/// of distant players arrive one by one, and waking up for each costs a system
+/// call every time.
+pub const WORKER_WAIT_FOR: usize = 32;
+
+/// Longest a worker sleeps, even if fewer packets arrived (milliseconds).
+/// Every packet can wait this long.
+pub const WORKER_MAX_WAIT_MS: u32 = 1;
 
 /// Buffer Group ID for io_uring provided buffers.
 pub const IO_URING_BGID: u16 = 0;
@@ -159,10 +164,6 @@ pub const TAG_OUTGOING_UDP: u64 = 2;
 ///   A snapshot needs many more sends. TX items are recycled as CQEs
 ///   complete, so the flush loop naturally throttles itself when items run out.
 pub const TX_CAPACITY: usize = MAX_CONNECTIONS_PER_WORKER;
-
-/// A broadcast goes out in groups of this many connections. 16 used less CPU
-/// than 64 or 256.
-pub const BROADCAST_GROUP: u32 = 16;
 
 // ---------------------------------------------------------------------------
 // msghdr / ancillary control buffer

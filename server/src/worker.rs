@@ -1,8 +1,8 @@
 use crate::config::Config;
 use crate::const_settings::{
-    BROADCAST_GROUP, DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH,
-    MSG_CONTROL_LEN, PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP,
-    TAG_OUTGOING_UDP, TIMER_CHECK_INTERVAL, TX_CAPACITY, WORKER_MAX_WAIT_MS,
+    DGRAM_MAX_SEND_SIZE, IO_URING_BGID, IO_URING_NUM_BUFFERS, IO_URING_SQ_DEPTH, MSG_CONTROL_LEN,
+    PKT_BUF_SIZE, SOCKET_RECV_BUF_SIZE, SOCKET_SEND_BUF_SIZE, TAG_INCOMING_UDP, TAG_OUTGOING_UDP,
+    TIMER_CHECK_INTERVAL, TX_CAPACITY, WORKER_MAX_WAIT_MS, WORKER_WAIT_FOR,
 };
 use crate::master::PixelWrite;
 use crate::paint::{Outcome, PaintGate};
@@ -38,9 +38,6 @@ pub struct WorkerCore {
     tx_free_indices: Vec<usize>,
     msghdr: Box<libc::msghdr>,
     stats: Arc<WorkerStats>,
-
-    /// Completions being handled. Kept to reuse the memory.
-    cqes: Vec<(u64, i32, u32)>,
 }
 
 unsafe impl Send for WorkerCore {}
@@ -140,13 +137,13 @@ fn count_enqueue(stats: &WorkerStats, result: quiche::Result<()>) {
     }
 }
 
-/// Submit pending entries and sleep until a completion arrives, but no longer
-/// than `WORKER_MAX_WAIT_MS`.
+/// Submit pending entries and sleep until `WORKER_WAIT_FOR` completions are
+/// there, but no longer than `WORKER_MAX_WAIT_MS`.
 #[cfg(target_os = "linux")]
 fn submit_and_wait(ring: &IoUring) {
     let timeout = types::Timespec::new().nsec(WORKER_MAX_WAIT_MS * 1_000_000);
     let args = types::SubmitArgs::new().timespec(&timeout);
-    match ring.submitter().submit_with_args(1, &args) {
+    match ring.submitter().submit_with_args(WORKER_WAIT_FOR, &args) {
         Ok(_) => {}
         // Time is up, a signal, or completions to reap first: carry on.
         Err(e)
@@ -196,7 +193,6 @@ impl WorkerCore {
                 msghdr
             }),
             stats,
-            cqes: Vec::with_capacity(u16::MAX as usize),
         }
     }
 
@@ -262,6 +258,8 @@ impl WorkerCore {
             .setup_coop_taskrun()
             // only one thread will be submitting requests
             .setup_single_issuer()
+            // the kernel wakes us once for all packets, not once for each
+            .setup_defer_taskrun()
             .build(IO_URING_SQ_DEPTH)
             .expect("Failed to create io_uring")
     }
@@ -323,12 +321,6 @@ impl WorkerCore {
                 }
                 if !self.send_packets(ring, fd_types, slot) {
                     self.transport.connections.mark_ready(slot);
-                }
-                // Send in small groups: the next group reuses the TX buffers,
-                // and early acknowledgements find their connection in the cache.
-                if slot % BROADCAST_GROUP == BROADCAST_GROUP - 1 {
-                    ring.submit().expect("io_uring submission failed");
-                    self.handle_completions(ring, fd_types);
                 }
             }
         }
@@ -505,22 +497,6 @@ impl WorkerCore {
         }
     }
 
-    /// Handle what the kernel has finished, then send the answers.
-    #[cfg(target_os = "linux")]
-    fn handle_completions(&mut self, ring: &mut IoUring, fd_types: types::Fd) {
-        // Every completion owns a receive buffer or a TX slot: dropping one
-        // would leak it.
-        let mut cqes = std::mem::take(&mut self.cqes);
-        cqes.extend(
-            ring.completion()
-                .map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())),
-        );
-        self.process_pending_cqes(ring, fd_types, &cqes);
-        cqes.clear();
-        self.cqes = cqes;
-        self.flush_outgoing(ring, fd_types);
-    }
-
     #[cfg(target_os = "linux")]
     fn process_pending_cqes(
         &mut self,
@@ -570,6 +546,10 @@ impl WorkerCore {
         let mut last_tick = Instant::now();
         let mut last_check = last_tick;
 
+        // Allocate once outside the loop — avoids a ~1 MB stack frame (Box::new
+        // builds the array on the stack before moving it to the heap) every tick.
+        let mut pending_cqes: Vec<(u64, i32, u32)> = Vec::with_capacity(u16::MAX as usize);
+
         loop {
             submit_and_wait(&ring);
             let now = Instant::now();
@@ -578,9 +558,21 @@ impl WorkerCore {
             self.handle_tick(now, &mut last_tick);
             self.handle_broadcast(&mut ring, fd_types);
 
-            // After the broadcast: connections accepted here are not established
-            // yet and would not get it.
-            self.handle_completions(&mut ring, fd_types);
+            // Every completion owns a receive buffer or a TX slot: dropping one
+            // would leak it.
+            pending_cqes.clear();
+            pending_cqes.extend(
+                ring.completion()
+                    .map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())),
+            );
+
+            self.process_pending_cqes(&mut ring, fd_types, &pending_cqes);
+
+            // orer important here.
+            // we first broadcast to all *established* connections, then we flush the pending sqes.
+            // new connections accepted (but not yet established) will not receive the broadcast.
+            // We accept them in process_pending_cqes and send ACK from server here
+            self.flush_outgoing(&mut ring, fd_types);
             self.maintain_connections(now, &mut last_check);
         }
     }
