@@ -3,7 +3,8 @@
 
 use crate::config::Config;
 use crate::const_settings::{
-    DGRAM_MAX_SEND_SIZE, TIMER_CHECK_INTERVAL, WORKER_MAX_WAIT, WORKER_WAIT_FOR,
+    DGRAM_MAX_SEND_SIZE, TIMER_CHECK_INTERVAL, WORKER_MAX_WAIT, WORKER_RECEIVE_EVERY,
+    WORKER_WAIT_FOR,
 };
 use crate::master::PixelWrite;
 use crate::nic::{Filter, Nic};
@@ -81,6 +82,10 @@ impl WorkerCore {
             // Queue and send in one visit, while the CPU has the connection in
             // its cache.
             for slot in 0..self.transport.connections.slots() {
+                // The first answers arrive before we are done.
+                if slot % WORKER_RECEIVE_EVERY == 0 {
+                    self.receive(nic);
+                }
                 let Some(session) = self.transport.connections.get_mut(slot) else {
                     continue;
                 };
@@ -108,6 +113,17 @@ impl WorkerCore {
         if !self.transport.awaiting_snapshot.is_empty() {
             self.updates.request_snapshot();
         }
+    }
+
+    /// Handle all packets that have arrived. Returns how many.
+    fn receive(&mut self, nic: &mut Nic) -> usize {
+        let count = nic.receive();
+        while let Some(mut packet) = nic.take() {
+            self.handle_packet(&mut packet);
+            nic.done(packet);
+        }
+        nic.refill();
+        count
     }
 
     fn handle_packet(&mut self, frame: &mut [u8]) {
@@ -221,11 +237,7 @@ impl WorkerCore {
             self.handle_tick(now, &mut last_tick);
             // First everybody who is connected, then the answers to new ones.
             self.handle_broadcast(&mut nic);
-            let received = nic.receive();
-            while let Some(mut packet) = nic.take() {
-                self.handle_packet(&mut packet);
-                nic.done(packet);
-            }
+            let received = self.receive(&mut nic);
             self.flush_outgoing(&mut nic);
             nic.flush();
             self.maintain_connections(&nic, now, &mut last_check);

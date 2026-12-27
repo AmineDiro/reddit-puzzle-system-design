@@ -182,7 +182,7 @@ impl Nic {
         }
     }
 
-    /// Hand everything over to the card, in both directions.
+    /// Hand the written packets over to the card, and take back sent ones.
     pub fn flush(&mut self) {
         let sent = NIC_FRAMES as usize;
         self.sending -= self.rings.completion_ring.dequeue(&mut self.umem, sent);
@@ -202,6 +202,10 @@ impl Nic {
                 )
             };
         }
+    }
+
+    /// Hand the frames we are done with back to the card, to receive more.
+    pub fn refill(&mut self) {
         if self.empty > 0 {
             let _ = unsafe {
                 self.rings
