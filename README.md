@@ -23,7 +23,8 @@ More numbers: [docs/server_benchmarks.md](docs/server_benchmarks.md).
 
 | Path | What it is |
 |---|---|
-| `server/` | The canvas server: quiche + io_uring, Linux only |
+| `server/` | The canvas server: quiche + AF_XDP, Linux only |
+| `xdp-filter/` | The eBPF program that hands game packets to the server, see [docs/AF_XDP.md](docs/AF_XDP.md) |
 | `client/` | The load generator: simulates thousands of players, Linux only |
 | `protocol/` | The message format, used by both |
 | `bench/` | Benchmarks: how to run them, see [bench/README.md](bench/README.md) |
@@ -34,26 +35,19 @@ More numbers: [docs/server_benchmarks.md](docs/server_benchmarks.md).
 
 ### Run it
 
-You need Linux, or a Mac with [OrbStack](https://orbstack.dev). This starts a
-server and 1,000 clients in Docker:
+This branch needs Linux and root, because the server takes packets directly from
+the network card. Compile with cmake and clang installed, and name the card:
 
 ```bash
-docker compose -f docker/compose.yml up --build
+cargo build --release -p server -p client
+sudo ./target/release/server --interface eth0 --workers 2
 ```
 
-Press Ctrl-C to stop. On a bigger machine, choose the CPUs and the load:
-
-```bash
-SERVER_CPUS=0-2,6-8 CLIENT_CPUS=3,9 WORKERS=5 CLIENTS=20000 \
-    docker compose -f docker/compose.yml up --build
-```
-
-Without Docker, on Linux with cmake and clang installed:
-
-```bash
-cargo run --release -p server -- --workers 2
-cargo run --release -p client -- --target 127.0.0.1:4433 --clients 1000 --id test
-```
+The server gives the card one queue per worker. The players must be on another
+machine: packets to yourself never reach the card. To try it on one machine,
+also on a Mac with [OrbStack](https://orbstack.dev), use the test with a virtual
+cable: `bench/xdp/compare.sh terraform af-xdp`. The Docker files are for the
+version with io_uring.
 
 To measure the speed or compare two commits, follow [bench/README.md](bench/README.md).
 
@@ -65,10 +59,10 @@ One process with several network threads (workers) and one thread that owns the
 canvas (the master). In the picture, blue is pixels coming in, green is updates
 going out, purple is the master.
 
-- **One socket per worker.** All workers listen on port 4433 with `SO_REUSEPORT`. The kernel sends each client to one worker.
+- **One queue of the network card per worker.** The card sends each client to one queue.
   - *Why*: a connection lives on one worker, so workers share nothing and need no locks.
-- **io_uring.** A worker hands a whole batch of network operations to the kernel at once.
-  - *Why*: one system call for many packets instead of one per packet.
+- **AF_XDP.** A small eBPF program in the network driver puts game packets straight into the worker's memory. The worker writes answers there too, with all headers. See [docs/AF_XDP.md](docs/AF_XDP.md).
+  - *Why*: the network code of Linux costs more than anything else we do.
 - **Work only where needed.** A worker touches a connection only when a packet arrives, a timer fires or there is an update to send. Every 20 ms it checks the timers.
   - *Why*: 10,000 quiet connections cost almost nothing.
 - **Cooldown at the door.** A player may paint once every 300 seconds. The worker checks this with one bit per player.
