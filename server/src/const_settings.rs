@@ -98,9 +98,9 @@ pub const NIC_FRAMES: u32 = 4096;
 /// sends at most 32 per system call.
 pub const NIC_KICK_EVERY: usize = 32;
 
-/// While it sends an update to everybody, a worker also receives, each time
-/// after this many players. Their answers would not fit into the frames.
-pub const WORKER_RECEIVE_EVERY: u32 = 256;
+/// A worker that is late sends an update to this many players, then receives,
+/// and so on. The answers of all players would not fit into the frames.
+pub const WORKER_SEND_AT_ONCE: u32 = 256;
 
 /// A worker sleeps after a round with fewer packets than this.
 pub const WORKER_WAIT_FOR: usize = 32;

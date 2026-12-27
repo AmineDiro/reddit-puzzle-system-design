@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::const_settings::{
-    DGRAM_MAX_SEND_SIZE, TIMER_CHECK_INTERVAL, WORKER_MAX_WAIT, WORKER_RECEIVE_EVERY,
+    DGRAM_MAX_SEND_SIZE, TIMER_CHECK_INTERVAL, WORKER_MAX_WAIT, WORKER_SEND_AT_ONCE,
     WORKER_WAIT_FOR,
 };
 use crate::master::PixelWrite;
@@ -13,7 +13,7 @@ use crate::paint::{Outcome, PaintGate};
 use crate::spsc::SpscRingBuffer;
 use crate::stats::WorkerStats;
 use crate::transport::TransportState;
-use crate::updates::UpdateLog;
+use crate::updates::{Update, UpdateLog};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +24,19 @@ pub struct WorkerCore {
     transport: TransportState,
     updates: Arc<UpdateLog>,
     last_version: u64,
+    round: Option<Round>,
+    /// How long a round takes.
+    round_time: Duration,
     stats: Arc<WorkerStats>,
+}
+
+/// Sending the latest updates to everybody. Spread over time: all at once
+/// would overflow the queues of the network.
+struct Round {
+    updates: Vec<Arc<Update>>,
+    start: Instant,
+    /// The first player who has not got them yet.
+    next: u32,
 }
 
 /// Classify the outcome of queueing one datagram on a connection.
@@ -50,6 +62,9 @@ impl WorkerCore {
             transport: TransportState::new(config.max_clients),
             updates,
             last_version: 0,
+            round: None,
+            // The rest of the time is a reserve for the next round.
+            round_time: Duration::from_millis(config.broadcast_interval_ms) * 4 / 5,
             stats,
         }
     }
@@ -63,14 +78,27 @@ impl WorkerCore {
         }
     }
 
-    fn handle_broadcast(&mut self, nic: &mut Nic) {
-        let news = self.updates.since(self.last_version);
-        let Some(latest) = news.last() else {
-            return;
+    /// Send the latest updates to the players whose turn it is by now. Returns
+    /// true if we are late.
+    fn handle_broadcast(&mut self, nic: &mut Nic, now: Instant) -> bool {
+        let mut round = match self.round.take() {
+            Some(round) => round,
+            None => {
+                let updates = self.updates.since(self.last_version);
+                let Some(latest) = updates.last() else {
+                    return false;
+                };
+                self.last_version = latest.version;
+                Round {
+                    updates,
+                    start: now,
+                    next: 0,
+                }
+            }
         };
-        self.last_version = latest.version;
 
-        let datagrams: Vec<&[u8]> = news
+        let datagrams: Vec<&[u8]> = round
+            .updates
             .iter()
             .flat_map(|u| {
                 u.deltas
@@ -79,13 +107,13 @@ impl WorkerCore {
             })
             .collect();
         if !datagrams.is_empty() {
+            let slots = self.transport.connections.slots();
+            let passed = (now - round.start).as_secs_f32() / self.round_time.as_secs_f32();
+            let due = (slots as f32 * passed.min(1.0)) as u32;
+            let end = due.min(round.next + WORKER_SEND_AT_ONCE);
             // Queue and send in one visit, while the CPU has the connection in
             // its cache.
-            for slot in 0..self.transport.connections.slots() {
-                // The first answers arrive before we are done.
-                if slot % WORKER_RECEIVE_EVERY == 0 {
-                    self.receive(nic);
-                }
+            for slot in round.next..end {
                 let Some(session) = self.transport.connections.get_mut(slot) else {
                     continue;
                 };
@@ -96,8 +124,19 @@ impl WorkerCore {
                     self.transport.connections.mark_ready(slot);
                 }
             }
+            round.next = round.next.max(end);
+            if round.next < slots {
+                self.round = Some(round);
+                return end < due;
+            }
         }
-        for update in &news {
+        self.finish_round(&round.updates);
+        false
+    }
+
+    /// Everybody has the updates. Now help those who miss older ones.
+    fn finish_round(&mut self, updates: &[Arc<Update>]) {
+        for update in updates {
             // It contains the deltas so far; everything later reaches every
             // connection as well. So a client can always continue from it.
             if let Some(snapshot) = &update.snapshot {
@@ -235,14 +274,13 @@ impl WorkerCore {
         loop {
             let now = Instant::now();
             self.handle_tick(now, &mut last_tick);
-            // First everybody who is connected, then the answers to new ones.
-            self.handle_broadcast(&mut nic);
+            let late = self.handle_broadcast(&mut nic, now);
             let received = self.receive(&mut nic);
             self.flush_outgoing(&mut nic);
             nic.flush();
             self.maintain_connections(&nic, now, &mut last_check);
             // The card goes on without us, so nothing has to wake us up.
-            if received < WORKER_WAIT_FOR {
+            if received < WORKER_WAIT_FOR && !late {
                 std::thread::sleep(WORKER_MAX_WAIT);
             }
         }

@@ -26,4 +26,4 @@ for i in 1 2 3; do
         --min-pixel-wait 100000 --max-pixel-wait 300000 "$@" > "client$i.log" 2>&1 &
 done
 sleep 12
-python3 /x/measure.py || { cat server.log; exit 1; }
+ip netns exec s python3 /x/measure.py || { cat server.log; exit 1; }

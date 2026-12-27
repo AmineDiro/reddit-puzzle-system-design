@@ -326,8 +326,8 @@ a 16-byte check value, so quiche refuses a packet with a wrong bit anyway.
 **If we are too slow,** the kernel runs out of empty frames and drops packets. This
 happened in our first version. A worker sent an update to 6,000 close players, and
 they all answered before it was done. 6,000 ACKs do not fit into 4,096 frames: a test
-run lost 700,000 packets. Now the worker also receives while it sends, after
-every 256 players (`WORKER_RECEIVE_EVERY`), and loses none.
+run lost 700,000 packets. Now a worker sends to at most 256 players
+(`WORKER_SEND_AT_ONCE`) before it receives again, and loses none.
 
 ## 9. The life of a sent packet
 
@@ -366,12 +366,12 @@ This is `WorkerCore::run` in `worker.rs`, shortened:
 
 ```rust
 loop {
-    self.handle_broadcast(&mut nic);        // a new update? send it to everybody
+    let late = self.handle_broadcast(&mut nic, now); // send the update to the next players
     let received = self.receive(&mut nic);  // step 8, for all new packets
     self.flush_outgoing(&mut nic);          // answers, for example to new players
     nic.flush();
     self.maintain_connections(...);         // timers, every 20 ms
-    if received < WORKER_WAIT_FOR {         // 32
+    if received < WORKER_WAIT_FOR && !late { // 32
         std::thread::sleep(WORKER_MAX_WAIT); // 1 ms
     }
 }
@@ -385,9 +385,23 @@ Here the driver fills the RX ring without us. We just look again after 1 ms and 
 all packets of that time. A packet can wait up to 1 ms longer. If 32 or more packets
 arrived, the worker does not sleep.
 
-**Why a kick after 32 packets?** An update for 2,300 players takes a worker many
-milliseconds. The first packets should not wait for the last ones. And without zero
-copy, Linux sends at most 32 packets per kick.
+**Why not send an update to everybody at once?** All workers get it at the same moment.
+If each sends as fast as it can, the network gets the traffic of 100 ms in
+a much shorter time, its queues can overflow, and packets are lost. So `handle_broadcast` spreads
+one update over 80 of the 100 ms. It is called about once per millisecond and
+computes how many players should have the update by now:
+
+```
+due = players of this worker x time since the start / 80 ms
+```
+
+It sends to the players between the last one it served and `due`, then returns. With
+2,300 players this is about 29 per millisecond. If the worker falls behind, `due` jumps
+ahead; then it does not sleep until it has caught up. The other 20 ms are a reserve. The
+price: a player gets an update up to 80 ms later, 40 ms on average.
+
+**Why a kick after 32 packets?** Without zero copy, Linux sends at most 32 packets per
+kick.
 
 ## 11. Zero copy or copy
 
@@ -479,6 +493,23 @@ version ran twice, in turns.
 
 All players had the newest canvas, and no packet was lost.
 
+These runs sent an update to everybody at once. A later test compares that with
+spreading it (step 10). The laptop ran on battery and was slower, so compare these
+numbers only with each other. "Busiest" is the highest speed within 5 ms.
+
+| Players | | At once | Spread |
+|---|---|---|---|
+| 2 to 100 ms away, 2 runs | packets/s at the busiest | 732,000 and 753,000 | **167,000 and 167,000** |
+| | CPU cores used by the workers | 0.589 and 0.584 | 0.546 and 0.547 |
+| | 50% / 99% of paints visible within | 125 / 300 ms | 150 / 300 ms |
+| close, 1 run | packets/s at the busiest | 513,000 | **174,000** |
+| | CPU cores used by the workers | 0.536 | 0.448 |
+| | 50% / 99% of paints visible within | 75 / 125 ms | 100 / 200 ms |
+
+The average is 120,000 packets/s. The load generator counts the delays in steps, so
+they are upper bounds. No packet was lost in any run: the virtual cable has no slow
+switch behind it. So this shows smaller bursts, not fewer losses.
+
 What this does not show:
 
 - It counts the worker threads only, not the work Linux does elsewhere for the
@@ -504,11 +535,10 @@ sh bench/xdp/compare.sh terraform af-xdp
   filter. A firewall rule for port 4433 has no effect.
 - **The send buffer of Linux is gone.** We have 4,096 frames per worker. When they are
   used up, the rest of the players waits for the next round.
-- **The send speed limit of Linux (`tx_maxrate`) has no effect here,**
-  according to the driver source. It belongs to
-  the normal send queues of the card, and AF_XDP uses others in `ixgbe`. On the rented
-  4 Gbit/s network we needed that limit to lose no packets. The worker would have to
-  spread its packets over the 100 ms itself.
+- **The send speed limit of Linux (`tx_maxrate`) has no effect here,** according to the
+  driver source: it belongs to the normal send queues of the card, and AF_XDP uses others
+  in `ixgbe`. The worker spreads updates itself (step 10), but not the full canvas for
+  new players. Those are only limited to 2 MB per worker and update.
 - **The Docker setups do not fit.** A Docker network gives a container one queue, so
   only one worker would get players. `bench/harness.py` does not work on this branch
   either. Use `bench/xdp/compare.sh`.
