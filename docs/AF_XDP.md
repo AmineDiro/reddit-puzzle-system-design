@@ -430,12 +430,11 @@ Zero copy: false
 - **On the laptop** we use a virtual cable (`veth`) between two network namespaces.
   The filter runs in native mode, but every packet is copied.
 - **On our Xeon machines** the driver is `ixgbe`. It has code for native mode and zero
-  copy, so we expect `Zero copy: true`. **We have not tested this yet.**
+  copy, and our X540 cards print `Zero copy: true`.
 
 ## 12. On a real card
 
-> **Not tested yet.** This step comes from reading the source of the `ixgbe` driver
-> (Linux 6.8). No real card has run this branch.
+Tested on two machines with Intel X540 cards and Linux 6.8 (driver `ixgbe`).
 
 **The problem.** Each worker needs its own queue, and each queue needs players. But
 the Intel cards 82599 and X540 spread packets over **at most 16 queues**
@@ -463,23 +462,64 @@ player's port, lowest 10 bits    queue
 Each of the 46 queues gets 22 or 23 rules. Players have more or less random ports, so
 the workers get about the same number of players.
 
+**The order matters.** The driver deletes all these rules when an XDP program is
+loaded, so they must be added after the server has started. Loading also restarts the
+link, for 6 to 10 seconds, and creates new interrupts.
+
 **Two more settings.**
 
 - `lro off`: the card must not merge packets. The driver refuses XDP otherwise.
 - `rxvlan off`: the card must not remove the VLAN tag. We need it in the frame,
   because we copy it into our answers.
 
-**How to start.** The script does all of this:
+**How to start.** `xdp.sh` changes the settings of the card. `ready.sh` waits for the
+link, adds the rules, and lets each core handle the interrupts of its own worker's
+queue:
 
 ```bash
 sudo bash terraform/xdp.sh eno1 46
-sudo ./server --interface eno1 --workers 46
+sudo ./server --interface eno1 --workers 46 > server.log 2>&1 &
+sudo bash bench/xdp/ready.sh eno1 PRIVATE_IP_OF_THE_OTHER_MACHINE
 ```
+
+`bench/remote.py --interface eno1` does all of it.
+
+**The older 82599 card** would probably need frames of 4 KB: from the driver source, it
+cuts the space in our 2 KB frames down to 1 KB, too small for a QUIC handshake. Not
+tested.
 
 Use the real card, `eno1`, also if the addresses belong to a VLAN on top of it, such
 as `eno1.1444`. The numbers of queues and workers must be the same.
 
 ## 13. Results
+
+### On real machines
+
+Two machines, each with 2 Intel E5-2670 v3 (24 cores, 2.3 GHz) and an X540 card, zero
+copy. 46 workers, players 2 to 100 ms away, one paint per player every 5 minutes. One
+run each.
+
+| 106,032 players | io_uring | AF_XDP | AF_XDP + prefetch |
+|---|---|---|---|
+| CPU cores used by the workers | 29.7 | 13.0 | **12.2** |
+| Busiest worker | 87% | 32% | **31%** |
+| Cycles per update, with its ACK | 62,500 | 27,200 | **25,400** |
+| 99% of paints visible within | 300 ms | 300 ms | 300 ms |
+
+**Prefetch:** the worker knows which player is next, and starts to load that player's
+data while it still works on the one before (`server/src/hot_lines.rs`).
+
+| Players | Busiest worker | Busiest thread of the load generator | |
+|---|---|---|---|
+| 130,416 | 37% | 83% | all fine |
+| **140,208** | **39%** | **93%** | all fine, but the load generator is almost full |
+| 149,652 | 72% | 40% | too much for the network: 4 of 9.7 Gbit/s arrived |
+
+So we have not reached the limit of the server yet.
+
+The card may interrupt each core at most 2,000 times per second (`coalesce500`).
+
+### On the laptop
 
 On the laptop: 12,000 players, 2 workers, copy mode. Each
 version ran twice, in turns.
@@ -515,8 +555,7 @@ What this does not show:
 - It counts the worker threads only, not the work Linux does elsewhere for the
   packets.
 - The laptop has an ARM CPU and a virtual cable. The Xeon can behave differently.
-- There is no zero copy here. On a real card we hope for more, but only a measurement
-  can tell.
+- There is no zero copy here.
 
 To repeat it, with Docker:
 

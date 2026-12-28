@@ -55,8 +55,8 @@ terraform output      # public and private addresses
 
 Set an alarm now, so you don't forget step 5.
 
-When a machine starts, `setup.sh` installs the tools and tunes Linux. Wait until
-it is done, on both machines:
+When a machine starts, `setup.sh` installs the tools, tunes Linux and restarts the
+machine once. Wait until it is done, on both machines:
 
 ```bash
 ssh root@PUBLIC_IP 'ls /root/ready || tail -3 /var/log/canvas-setup.log'
@@ -69,7 +69,7 @@ Check the private network and the CPU counters first:
 ```bash
 # on the server
 iperf3 -s
-# on the client: should show close to 10 Gbit/s
+# on the client: we got only 3.9 Gbit/s, although the cards can do 10
 iperf3 -c SERVER_PRIVATE_IP -P 8
 # on both: must show numbers, not "not supported"
 perf stat -e cycles,cache-misses,branch-misses sleep 1

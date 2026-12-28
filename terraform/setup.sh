@@ -39,7 +39,9 @@ for card in /sys/class/net/*/device; do
     # address, so one core would get everything between two machines.
     ethtool -N "$card" rx-flow-hash udp4 sdfn
 done
-# Full CPU speed, where the machine lets us choose.
+# Full CPU speed, where the machine lets us choose. The tuned service would
+# change it back, to 1.2 GHz.
+systemctl disable --now tuned || true
 for governor in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
     if [ -w "$governor" ]; then echo performance > "$governor"; fi
 done
