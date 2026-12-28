@@ -519,6 +519,19 @@ So we have not reached the limit of the server yet.
 
 The card may interrupt each core at most 2,000 times per second (`coalesce500`).
 
+### Fewer questions to quiche
+
+After the runs above, we found that the server called `conn.send()` three times per
+update: once for the packet, once to hear "nothing more", and once more after the ACK.
+Each call goes through the whole connection. Now it asks only when there can be
+something to send (`Session::is_idle`). Not yet measured on the real machines:
+
+| Laptop, 12,000 distant players, 2 workers | Before | Now |
+|---|---|---|
+| CPU cores used by the workers | 0.418 and 0.417 | 0.342 and 0.344 (**18% less**) |
+| Instructions per update, with its ACK | 17,200 | 12,800 |
+| Cache lines from RAM per update (simulated) | 195 | 167 |
+
 ### On the laptop
 
 On the laptop: 12,000 players, 2 workers, copy mode. Each
