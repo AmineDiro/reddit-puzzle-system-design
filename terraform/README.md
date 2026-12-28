@@ -1,4 +1,4 @@
-# Rent two machines for the benchmark
+# Rent machines for the benchmark
 
 Terraform rents two real machines at [Cherry Servers](https://www.cherryservers.com)
 (Lithuania) by the hour. One runs the server, one simulates the players.
@@ -81,7 +81,7 @@ provider could block a machine that does this on its public address.
 Then run the benchmark from the top folder of the repository, on your laptop:
 
 ```bash
-python3 bench/remote.py --server root@SERVER_PUBLIC_IP --client root@CLIENT_PUBLIC_IP \
+python3 bench/remote.py --server root@SERVER_PUBLIC_IP --client root@CLIENT_1_PUBLIC_IP root@CLIENT_2_PUBLIC_IP \
     --address SERVER_PRIVATE_IP --workers 1 --clients 4000 6000 8000 10000
 ```
 

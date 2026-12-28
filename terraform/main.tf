@@ -1,4 +1,4 @@
-# Rents two real machines at Cherry Servers by the hour.
+# Rents three real machines at Cherry Servers by the hour.
 #
 #   terraform apply     rents them, this starts the billing
 #   terraform destroy   deletes them, this stops the billing
@@ -28,7 +28,7 @@ resource "cherryservers_ssh_key" "me" {
 }
 
 resource "cherryservers_server" "machine" {
-  for_each    = toset(["server", "client"])
+  for_each    = toset(["server", "client-1", "client-2"])
   hostname    = "canvas-${each.key}"
   project_id  = var.project_id
   region      = "LT-Siauliai"

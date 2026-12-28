@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run the benchmark on two real machines over SSH: one server, one for the players.
+"""Run the benchmark on real machines over SSH: one server, the others for the players.
 
     python3 bench/remote.py --server root@1.2.3.4 --client root@1.2.3.5 \\
         --address 10.0.0.1 --workers 1 --clients 4000 6000 8000
 
+--client takes several machines, each plays the same number of players.
 --address is the private address of the server. The first run copies the code of
 HEAD and compiles it, which takes a few minutes. Results are in bench_results/.
 """
@@ -71,15 +72,15 @@ def build(host, package, commit):
 
 
 def prepare(args):
-    """Compile on both machines and compare their clocks. Returns the commit."""
+    """Compile on all machines and compare their clocks. Returns the commit."""
     commit = harness.resolve(args.revision)
-    builds = [build(args.server, "server", commit), build(args.client, "client", commit)]
+    builds = [build(args.server, "server", commit), *(build(c, "client", commit) for c in args.client)]
     if any([b.wait() for b in builds]):
         sys.exit("compiling failed")
     # The server's samples are matched with the time of the load generator.
-    clocks = [float(ssh(h, "date +%s.%N")) - time.time() for h in (args.server, args.client)]
-    if abs(clocks[0] - clocks[1]) > 0.5:
-        sys.exit(f"the clocks of the machines differ by {abs(clocks[0] - clocks[1]):.1f} s")
+    clocks = [float(ssh(h, "date +%s.%N")) - time.time() for h in (args.server, *args.client)]
+    if max(clocks) - min(clocks) > 0.5:
+        sys.exit(f"the clocks of the machines differ by {max(clocks) - min(clocks):.1f} s")
     return commit
 
 
@@ -87,7 +88,7 @@ def run(args, config, out, tune="", profile=False):
     """One measurement. Every program stops by itself, even if we lose the connection."""
     before = config["ramp_secs"] + config["warmup_secs"]
     seconds = before + config["measure_secs"] + (25 if profile else 3)
-    for host in (args.server, args.client):  # left over from a run that was interrupted
+    for host in (args.server, *args.client):  # left over from a run that was interrupted
         ssh(host, "pkill -x server; pkill -x client; pkill -f sampler.py", check=False)
     results = f"rm -rf ~/{HOME}/results && mkdir -p ~/{HOME}/results && cd ~/{HOME}/results"
     cpus = ssh(args.server, f"python3 - {args.address}", PICK_CPUS.encode()).decode().strip().split(",")
@@ -109,20 +110,23 @@ def run(args, config, out, tune="", profile=False):
             --stats-dir . {interface} {harness.server_args(config)} > server.log 2>&1""")
     time.sleep(3)
     if args.interface:
-        other = ssh(args.client, f"ip -o route get {args.address}").decode().split(" src ")[1].split()[0]
+        other = ssh(args.client[0], f"ip -o route get {args.address}").decode().split(" src ")[1].split()[0]
         ssh(args.server, f"cd {HOME}/results && bash ../src/bench/xdp/ready.sh {args.interface} {other}")
-    client = start(args.client, f"""{results}
-        timeout {seconds} sh ../src/bench/loadgen.sh ../client {args.address}:4433 . {config['processes']} \\
-            loadgen "{harness.client_args(config, 1)}" """)
+    clients = [
+        start(host, f"""{results}
+        timeout {seconds} sh ../src/bench/loadgen.sh ../client {args.address}:4433 . {args.processes} \\
+            loadgen{number} "{harness.client_args(config, 1)}" """)
+        for number, host in enumerate(args.client, 1)
+    ]
     perf = start(args.server, f"""sleep {before}; cd ~/{HOME}/results
         sh ../src/bench/profile.sh {config['measure_secs'] - 2} {'all' if profile else ''} 2> perf.err""")
     problems = []
-    if client.wait() != 124:  # 124: it ran until its time was over
-        problems.append("the load generator exited early")
+    if any([c.wait() != 124 for c in clients]):  # 124: it ran until its time was over
+        problems.append("a load generator exited early")
     if server.wait() != 124:
         problems.append("the server exited early")
     perf.wait()
-    for host in (args.server, args.client):
+    for host in (args.server, *args.client):
         files = ssh(host, f"tar -c -C {HOME}/results --exclude=*.key --exclude=*.crt .")
         subprocess.run(["tar", "-x", "-C", str(out)], input=files, check=True)
     metrics, found = analyze.analyze(out, config)
@@ -135,11 +139,12 @@ HEADER = "workers  players  connected  p50 ms  p99 ms  busiest worker  machine c
 
 def measure(args, commit, out, workers, clients, cooldown=20, tune="", profile=False, server_args=""):
     """Run once, save run.json and print one line. Returns the metrics and the problems."""
-    clients -= clients % args.processes
+    processes = args.processes * len(args.client)
+    clients -= clients % processes
     config = harness.load_config("realistic", "local", {
-        "clients": clients, "processes": args.processes, "endpoints": 256,
+        "clients": clients, "processes": processes, "endpoints": 256,
         "server_workers": workers, "cooldown_secs": cooldown,
-        "ramp_secs": max(5, clients // 2500), "warmup_secs": 10, "measure_secs": args.measure_secs,
+        "ramp_secs": max(5, clients // (2500 * len(args.client))), "warmup_secs": 10, "measure_secs": args.measure_secs,
         "extra_server_args": server_args, "extra_client_args": args.client_args,
     })  # fmt: skip
     out.mkdir(parents=True)
@@ -158,9 +163,9 @@ def measure(args, commit, out, workers, clients, cooldown=20, tune="", profile=F
 def machine_arguments(description):
     parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", required=True, help="for example root@1.2.3.4")
-    parser.add_argument("--client", required=True)
+    parser.add_argument("--client", nargs="+", required=True, help="one or more machines")
     parser.add_argument("--address", required=True, help="private address of the server")
-    parser.add_argument("--processes", type=int, default=8, help="load generators, one core each")
+    parser.add_argument("--processes", type=int, default=8, help="load generators on each client machine, one core each")
     parser.add_argument("--measure-secs", type=int, default=15)
     parser.add_argument("--client-args", default="", help='for example "--delay-ms 20 50" for distant players')
     parser.add_argument("--interface", default="", help="network card of an AF_XDP server, for example eno1")
