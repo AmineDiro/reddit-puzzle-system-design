@@ -27,6 +27,19 @@ pub struct Session {
     ids: [Vec<u8>; 2],
 }
 
+impl Session {
+    /// Asking this connection for a packet would be in vain. That question is
+    /// expensive: quiche looks at all its parts to find nothing.
+    #[inline]
+    pub fn is_idle(&mut self) -> bool {
+        self.conn.is_established()
+            && !self.conn.is_draining()
+            && !self.conn.is_closed()
+            && self.conn.dgram_send_queue_len() == 0
+            && self.snapshot.is_done(&mut self.conn)
+    }
+}
+
 pub struct Connections {
     /// Boxed: a slot is one pointer, and sessions never move.
     slots: Vec<Option<Box<Session>>>,

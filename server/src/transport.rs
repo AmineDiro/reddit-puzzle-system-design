@@ -222,7 +222,7 @@ impl TransportState {
             from: peer,
             to: local,
         };
-        let _ = session.conn.recv(buf, recv_info);
+        let received = session.conn.recv(buf, recv_info);
 
         let known_missing = session.missing;
         Self::process_datagrams_internal(session, scratch, &mut self.malformed_datagrams);
@@ -236,8 +236,13 @@ impl TransportState {
         } else if known_missing.is_none() && session.missing.is_some() {
             self.awaiting_catch_up.push_back(user_id);
         }
-        // Even without paints there may be something to acknowledge.
-        self.connections.mark_ready(user_id);
+        if received.is_ok() && scratch.is_empty() && session.is_idle() {
+            // Only an acknowledgement, as almost always. If it was more, our
+            // answer leaves with the next update.
+            self.connections.served(user_id);
+        } else {
+            self.connections.mark_ready(user_id);
+        }
 
         if scratch.is_empty() {
             None
@@ -321,6 +326,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn idle_only_when_the_client_has_the_whole_canvas() {
+        let mut server = server();
+        let mut client = connect(&mut server, 1000, 8);
+        let (me, local) = (addr(1, 1000), addr(2, 4433));
+        assert!(!server.connections.get_mut(0).unwrap().is_idle());
+        server.offer_snapshot(&vec![7; 3000].into());
+        // All packets with the canvas get lost.
+        exchange(&mut server, &mut client, me, local, || true);
+        assert!(!server.connections.get_mut(0).unwrap().is_idle());
+        // They are sent again after a timeout.
+        for _ in 0..100 {
+            if server.connections.get_mut(0).unwrap().is_idle() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            server.connections.run_timers(std::time::Instant::now());
+            exchange(&mut server, &mut client, me, local, || false);
+            exchange(&mut server, &mut client, me, local, || false);
+        }
+        assert!(server.connections.get_mut(0).unwrap().is_idle());
+        let mut canvas = [0; 4000];
+        let mut len = 0;
+        while let Ok((n, _)) = client.stream_recv(3, &mut canvas[len..]) {
+            len += n;
+        }
+        assert_eq!(len, 3000);
     }
 
     #[test]

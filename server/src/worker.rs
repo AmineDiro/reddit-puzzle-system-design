@@ -243,6 +243,9 @@ impl WorkerCore {
                     nic.send(frame, len, &session.link, from, to);
                     self.stats.udp_tx_packets.inc();
                     self.stats.udp_tx_bytes.add(len as u64);
+                    if session.is_idle() {
+                        break;
+                    }
                 }
                 Err(_) => {
                     nic.unused(frame);

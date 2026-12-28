@@ -10,6 +10,8 @@ use std::sync::Arc;
 pub struct SnapshotSender {
     wanted: bool,
     current: Option<Transfer>,
+    /// Handed over completely, but the client may not have all of it.
+    unconfirmed: Option<u64>,
     /// Streams used so far.
     streams: u64,
 }
@@ -23,6 +25,16 @@ struct Transfer {
 impl SnapshotSender {
     pub fn is_pending(&self) -> bool {
         self.wanted || self.current.is_some()
+    }
+
+    /// Nothing is left to send, and nothing can get lost any more.
+    #[inline]
+    pub fn is_done(&mut self, conn: &mut Connection) -> bool {
+        // The connection forgets a stream when the client has all of it.
+        self.unconfirmed = self
+            .unconfirmed
+            .filter(|&stream| conn.stream_capacity(stream).is_ok());
+        !self.is_pending() && self.unconfirmed.is_none()
     }
 
     /// The client needs a snapshot. Returns whether that is news: a request
@@ -58,7 +70,10 @@ impl SnapshotSender {
             let rest = &transfer.data[transfer.sent..];
             match conn.stream_send(transfer.stream, rest, true) {
                 Ok(sent) if sent < rest.len() && sent > 0 => transfer.sent += sent,
-                Ok(sent) if sent == rest.len() => self.current = None,
+                Ok(sent) if sent == rest.len() => {
+                    self.unconfirmed = Some(transfer.stream);
+                    self.current = None;
+                }
                 // Out of window, or too many open streams: wait.
                 Ok(_) | Err(quiche::Error::Done | quiche::Error::StreamLimit) => return,
                 // The client does not want it or is gone.
