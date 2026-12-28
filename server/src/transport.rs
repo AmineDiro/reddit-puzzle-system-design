@@ -1,4 +1,4 @@
-use crate::connections::{Connections, Session};
+use crate::connections::{Connections, Session, slot_of};
 use crate::const_settings::{
     DGRAM_MAX_SEND_SIZE, MAX_CATCH_UP_BYTES_PER_UPDATE, MAX_SNAPSHOT_BYTES_PER_UPDATE,
     QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS, QUIC_INITIAL_MAX_DATA,
@@ -10,7 +10,6 @@ use crate::master::PixelWrite;
 use crate::packet::Link;
 use crate::updates::{Update, merge};
 use quiche::RecvInfo;
-use rand::Rng;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -96,23 +95,21 @@ impl TransportState {
             self.refused_packets += 1;
             return None;
         }
-        let mut scid = [0; quiche::MAX_CONN_ID_LEN];
-        rand::thread_rng().fill(&mut scid);
-        let id = quiche::ConnectionId::from_ref(&scid);
-        let conn = quiche::accept(&id, None, local, peer, &mut self.config).ok()?;
-        self.connections
-            .insert(conn, [scid.to_vec(), dcid.to_vec()])
+        let id = self.connections.next_id();
+        let scid = quiche::ConnectionId::from_ref(&id);
+        let conn = quiche::accept(&scid, None, local, peer, &mut self.config).ok()?;
+        self.connections.insert(conn, id, dcid.to_vec())
     }
 
     /// Start to load the session that a packet belongs to into the cache.
     #[inline]
     pub fn prefetch(&self, payload: &[u8]) {
         // A short header: one byte, then the id that we chose.
-        if let Some(id) = payload.get(1..1 + quiche::MAX_CONN_ID_LEN)
-            && payload[0] & 0x80 == 0
-            && let Some(slot) = self.connections.find(id)
+        if let Some((first, rest)) = payload.split_first()
+            && first & 0x80 == 0
+            && let Some(id) = rest.first_chunk()
         {
-            self.connections.prefetch(slot, hot_lines::RECEIVE);
+            self.connections.prefetch(slot_of(id), hot_lines::RECEIVE);
         }
     }
 
@@ -259,7 +256,7 @@ mod tests {
     use crate::const_settings::{BROADCAST_CHUNK_SIZE, CANVAS_SIZE};
     use crate::updates::{Publisher, UpdateLog};
     use protocol::{Message, Tracker};
-    use rand::{SeedableRng, rngs::StdRng};
+    use rand::{Rng, SeedableRng, rngs::StdRng};
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -344,6 +341,7 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
+            server.connections.served(0);
             server.connections.run_timers(std::time::Instant::now());
             exchange(&mut server, &mut client, me, local, || false);
             exchange(&mut server, &mut client, me, local, || false);
