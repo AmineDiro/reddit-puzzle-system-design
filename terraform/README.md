@@ -1,22 +1,23 @@
 # Rent machines for the benchmark
 
-Terraform rents two real machines at [Cherry Servers](https://www.cherryservers.com)
-(Lithuania) by the hour. One runs the server, one simulates the players.
+Terraform rents three real machines at [Cherry Servers](https://www.cherryservers.com)
+(Lithuania) by the hour. One runs the server, two simulate the players.
 
 | | Each machine |
 |---|---|
 | CPU | 2 x Intel E5-2670v3, 24 cores / 48 threads |
 | RAM | 128 GB |
 | Network | 10 Gbit/s, private network included |
-| Price | EUR 0.91 per hour plus VAT, checked in December 2026 |
+| Price | We paid EUR 0.59 per hour plus VAT in December 2026 |
 
-**You pay from `terraform apply` until `terraform destroy`.** Two hours with both
-machines cost about EUR 3.63 plus VAT.
+**You pay from `terraform apply` until `terraform destroy`.** One hour with all
+three costs about EUR 1.77 plus VAT. But with EUR 4.32 of credit, Cherry refused to
+rent any ("Insufficient balance"), so keep at least EUR 10 there.
 
 ## 1. Prepare once
 
 1. Ask the [live chat](https://www.cherryservers.com) first: *"Can I top up about
-   10 EUR by PayPal and order two hourly servers without ID verification?"*
+   10 EUR by PayPal and order three hourly servers without ID verification?"*
 2. Create an account on [portal.cherryservers.com](https://portal.cherryservers.com).
 3. Top up the team balance by PayPal, about EUR 10. Don't add a card: that needs
    an ID check, and could charge you automatically.
