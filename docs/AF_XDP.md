@@ -484,9 +484,13 @@ sudo bash bench/xdp/ready.sh eno1 PRIVATE_IP_OF_THE_OTHER_MACHINE
 
 `bench/remote.py --interface eno1` does all of it.
 
-**The older 82599 card** would probably need frames of 4 KB: from the driver source, it
-cuts the space in our 2 KB frames down to 1 KB, too small for a QUIC handshake. Not
-tested.
+**The older 82599 card** needs frames of 4 KB: `FrameSize::FourK` in `server/src/nic.rs`.
+It cuts the space in our 2 KB frames down to 1 KB. Then small packets arrive, but no QUIC
+handshake does, and no player can connect. Tested on two machines: with 4 KB it works,
+with zero copy.
+
+**Two ports joined together (`bond0`):** switch one of them off and use the other, on
+both machines (`ip link set enp2s0f1 down`).
 
 Use the real card, `eno1`, also if the addresses belong to a VLAN on top of it, such
 as `eno1.1444`. The numbers of queues and workers must be the same.
@@ -524,7 +528,21 @@ The card may interrupt each core at most 2,000 times per second (`coalesce500`).
 After the runs above, we found that the server called `conn.send()` three times per
 update: once for the packet, once to hear "nothing more", and once more after the ACK.
 Each call goes through the whole connection. Now it asks only when there can be
-something to send (`Session::is_idle`). Not yet measured on the real machines:
+something to send (`Session::is_idle`).
+
+On two small Xeon machines (E5-1620 v4, 4 cores, 82599 card, zero copy) with 6 workers.
+Two runs each, the averages are shown. All players had the newest canvas, and 99% of
+paints were visible within 300 ms:
+
+| Players | | Before | Now | |
+|---|---|---|---|---|
+| 13,824 | CPU cores used by the workers | 0.85 | 0.75 | **11% less** |
+| | Cycles per update, with its ACK | 20,870 | 18,550 | 11% less |
+| 41,472 | CPU cores used by the workers | 3.18 | 2.76 | **13% less** |
+| | Cycles per update, with its ACK | 26,250 | 22,690 | 14% less |
+
+With 48,384 players the load generator was full (96%). The server was at 64%.
+
 
 | Laptop, 12,000 distant players, 2 workers | Before | Now |
 |---|---|---|

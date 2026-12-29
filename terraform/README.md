@@ -10,9 +10,19 @@ Terraform rents three real machines at [Cherry Servers](https://www.cherryserver
 | Network | 10 Gbit/s, private network included |
 | Price | We paid EUR 0.59 per hour plus VAT in December 2026 |
 
-**You pay from `terraform apply` until `terraform destroy`.** One hour with all
-three costs about EUR 1.77 plus VAT. But with EUR 4.32 of credit, Cherry refused to
-rent any ("Insufficient balance"), so keep at least EUR 10 there.
+**You pay from `terraform apply` until `terraform destroy`.** The price and the stock
+change: on 29 December 2026 this type cost EUR 1.09 per hour with VAT and was sold out.
+
+Smaller and cheaper, for a first test: two machines with 4 cores, EUR 0.24 per hour
+each with VAT. They have two 10 Gbit/s ports joined together, and their older 82599
+card needs 4 KB frames (see [AF_XDP.md](../docs/AF_XDP.md), step 12):
+
+```bash
+terraform apply -var plan=e5-1620v4 -var clients=1
+```
+
+With EUR 4.32 of credit, Cherry accepted these two, but refused three big ones
+("Insufficient balance").
 
 ## 1. Prepare once
 
