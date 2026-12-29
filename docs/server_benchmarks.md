@@ -119,6 +119,32 @@ need 3,300 per second. **The master is not the bottleneck.**
 cargo run --release -p server --example master_bench -- 100 50000
 ```
 
+## Saving the canvas
+
+`--canvas-file PATH` keeps the canvas in a file. Once per second, if something changed,
+the master hands all 1,000,000 pixels to the disk with one io_uring request and goes on.
+It never waits (`server/src/disk.rs`).
+
+**Why no log, as in a database?** Each pixel is one byte. If a write stops halfway, a
+pixel has its old or its new color, and both are fine. A crash loses the paints of about
+the last second.
+
+On the laptop, 12,000 players 2 to 100 ms away, 2 workers, 2 runs each:
+
+| | In memory only | Saved every second |
+|---|---|---|
+| CPU cores used by the workers | 0.440 and 0.438 | 0.424 and 0.434 |
+| 50% / 99% of paints visible within | 150 / 300 ms | 150 / 300 ms |
+
+- **The master** needs 0.27 ms per save (median). About half of that is comparing the
+  canvas with the last saved one.
+- **System calls of the master:** one `io_uring_enter` per second.
+- **The disk** has the canvas safely after 1.7 ms (99%: 7 ms).
+- **After `kill -9`** the server continued with 1,083 painted pixels of 1,091 accepted paints.
+
+This was a virtual disk with btrfs, not yet a real server. Writing 1 MB per second is at
+most 87 GB per day, which matters for the life of a small SSD.
+
 ## Idea: fewer confirmations
 
 Our simulated players confirm every update. In a quick test they confirmed only
