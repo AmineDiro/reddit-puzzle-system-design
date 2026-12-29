@@ -76,7 +76,12 @@ def cpu_times():
             name, *values = line.split()
             values = [int(v) / TICKS for v in values[:8]]
             idle = values[3] + values[4]
-            cpus[name[3:]] = {"busy_s": sum(values) - idle, "total_s": sum(values)}
+            cpus[name[3:]] = {
+                "busy_s": sum(values) - idle,
+                "total_s": sum(values),
+                "kernel_s": values[2],
+                "interrupts_s": values[5] + values[6],  # mostly network packets
+            }
     return cpus
 
 
@@ -90,10 +95,15 @@ def nic_counters():
     for nic in sorted(os.listdir("/sys/class/net")):
         if nic == "lo" or not os.path.isdir(f"/sys/class/net/{nic}/statistics"):
             continue
-        names = ["rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped"]
+        names = ["rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped", "rx_missed_errors"]
         base = f"/sys/class/net/{nic}/statistics"
         nics[nic] = {n: int(read(f"{base}/{n}") or 0) for n in names}
     return nics
+
+
+def memory():
+    rows = (line.split() for line in read("/proc/meminfo").splitlines())
+    return {r[0][:-1]: int(r[1]) for r in rows if r[0] in ("MemTotal:", "MemAvailable:", "AnonHugePages:")}
 
 
 def softnet():
@@ -115,6 +125,7 @@ def sample(process):
         "udp": udp_counters(),
         "nics": nic_counters(),
         "softnet": softnet(),
+        "memory_kb": memory(),
     }
 
 

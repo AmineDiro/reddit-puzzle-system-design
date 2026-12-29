@@ -1,14 +1,15 @@
-use crate::connections::{Connections, Session};
+use crate::connections::{Connections, Session, slot_of};
 use crate::const_settings::{
     DGRAM_MAX_SEND_SIZE, MAX_CATCH_UP_BYTES_PER_UPDATE, MAX_SNAPSHOT_BYTES_PER_UPDATE,
     QUIC_DGRAM_QUEUE_LEN, QUIC_IDLE_TIMEOUT_MS, QUIC_INITIAL_MAX_DATA,
     QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
     QUIC_INITIAL_MAX_STREAM_DATA_UNI, QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
+use crate::hot_lines;
 use crate::master::PixelWrite;
+use crate::packet::Link;
 use crate::updates::{Update, merge};
 use quiche::RecvInfo;
-use rand::Rng;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -94,12 +95,22 @@ impl TransportState {
             self.refused_packets += 1;
             return None;
         }
-        let mut scid = [0; quiche::MAX_CONN_ID_LEN];
-        rand::thread_rng().fill(&mut scid);
-        let id = quiche::ConnectionId::from_ref(&scid);
-        let conn = quiche::accept(&id, None, local, peer, &mut self.config).ok()?;
-        self.connections
-            .insert(conn, [scid.to_vec(), dcid.to_vec()])
+        let id = self.connections.next_id();
+        let scid = quiche::ConnectionId::from_ref(&id);
+        let conn = quiche::accept(&scid, None, local, peer, &mut self.config).ok()?;
+        self.connections.insert(conn, id, dcid.to_vec())
+    }
+
+    /// Start to load the session that a packet belongs to into the cache.
+    #[inline]
+    pub fn prefetch(&self, payload: &[u8]) {
+        // A short header: one byte, then the id that we chose.
+        if let Some((first, rest)) = payload.split_first()
+            && first & 0x80 == 0
+            && let Some(id) = rest.first_chunk()
+        {
+            self.connections.prefetch(slot_of(id), hot_lines::RECEIVE);
+        }
     }
 
     /// The user a packet belongs to; an initial packet may bring a new one.
@@ -195,18 +206,20 @@ impl TransportState {
         buf: &mut [u8],
         peer: SocketAddr,
         local: SocketAddr,
+        link: Link,
     ) -> Option<(u32, &[PixelWrite])> {
         let hdr = quiche::Header::from_slice(buf, quiche::MAX_CONN_ID_LEN).ok()?;
 
         let user_id = self.find_or_accept(&hdr.dcid, hdr.ty, local, peer)?;
         let session = self.connections.get_mut(user_id)?;
+        session.link = link;
         let scratch = &mut self.pixels_scratch;
 
         let recv_info = RecvInfo {
             from: peer,
             to: local,
         };
-        let _ = session.conn.recv(buf, recv_info);
+        let received = session.conn.recv(buf, recv_info);
 
         let known_missing = session.missing;
         Self::process_datagrams_internal(session, scratch, &mut self.malformed_datagrams);
@@ -220,8 +233,13 @@ impl TransportState {
         } else if known_missing.is_none() && session.missing.is_some() {
             self.awaiting_catch_up.push_back(user_id);
         }
-        // Even without paints there may be something to acknowledge.
-        self.connections.mark_ready(user_id);
+        if received.is_ok() && scratch.is_empty() && session.is_idle() {
+            // Only an acknowledgement, as almost always. If it was more, our
+            // answer leaves with the next update.
+            self.connections.served(user_id);
+        } else {
+            self.connections.mark_ready(user_id);
+        }
 
         if scratch.is_empty() {
             None
@@ -238,7 +256,7 @@ mod tests {
     use crate::const_settings::{BROADCAST_CHUNK_SIZE, CANVAS_SIZE};
     use crate::updates::{Publisher, UpdateLog};
     use protocol::{Message, Tracker};
-    use rand::{SeedableRng, rngs::StdRng};
+    use rand::{Rng, SeedableRng, rngs::StdRng};
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -291,7 +309,7 @@ mod tests {
     ) {
         let mut buf = [0; 1500];
         while let Ok((len, _)) = conn.send(&mut buf) {
-            server.handle_incoming(&mut buf[..len], client, server_addr);
+            server.handle_incoming(&mut buf[..len], client, server_addr, Link::default());
         }
         for (_, session) in server.connections.iter_mut() {
             session.snapshot.advance(&mut session.conn);
@@ -305,6 +323,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn idle_only_when_the_client_has_the_whole_canvas() {
+        let mut server = server();
+        let mut client = connect(&mut server, 1000, 8);
+        let (me, local) = (addr(1, 1000), addr(2, 4433));
+        assert!(!server.connections.get_mut(0).unwrap().is_idle());
+        server.offer_snapshot(&vec![7; 3000].into());
+        // All packets with the canvas get lost.
+        exchange(&mut server, &mut client, me, local, || true);
+        assert!(!server.connections.get_mut(0).unwrap().is_idle());
+        // They are sent again after a timeout.
+        for _ in 0..100 {
+            if server.connections.get_mut(0).unwrap().is_idle() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            server.connections.served(0);
+            server.connections.run_timers(std::time::Instant::now());
+            exchange(&mut server, &mut client, me, local, || false);
+            exchange(&mut server, &mut client, me, local, || false);
+        }
+        assert!(server.connections.get_mut(0).unwrap().is_idle());
+        let mut canvas = [0; 4000];
+        let mut len = 0;
+        while let Ok((n, _)) = client.stream_recv(3, &mut canvas[len..]) {
+            len += n;
+        }
+        assert_eq!(len, 3000);
     }
 
     #[test]
@@ -348,7 +396,7 @@ mod tests {
         let mut conn = quiche::connect(None, &id, client, local, &mut server.config).unwrap();
         let mut buf = [0; 1500];
         let (len, _) = conn.send(&mut buf).unwrap();
-        server.handle_incoming(&mut buf[..len], client, local);
+        server.handle_incoming(&mut buf[..len], client, local, Link::default());
         assert_eq!((server.connections.len(), server.refused_packets), (3, 1));
     }
 

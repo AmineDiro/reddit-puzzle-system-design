@@ -19,6 +19,8 @@ services:
     <<: *common
     cpuset: ${SERVER_CPUS}
     working_dir: /tmp
+    environment:
+      GLIBC_TUNABLES: glibc.malloc.hugetlb=1:glibc.malloc.top_pad=67108864 # see the Dockerfile
     security_opt:
       - seccomp=${SECCOMP_PROFILE}
     volumes:

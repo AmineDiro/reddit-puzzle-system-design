@@ -4,7 +4,11 @@ pub mod connections;
 pub mod const_settings;
 pub mod cooldown;
 pub mod delta;
+pub mod hot_lines;
 pub mod master;
+#[cfg(target_os = "linux")]
+pub mod nic;
+pub mod packet;
 pub mod paint;
 pub mod snapshot;
 pub mod spsc;
@@ -12,4 +16,5 @@ pub mod stats;
 pub mod timing_wheel;
 pub mod transport;
 pub mod updates;
+#[cfg(target_os = "linux")]
 pub mod worker;

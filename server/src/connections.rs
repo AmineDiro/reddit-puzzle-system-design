@@ -1,16 +1,29 @@
 //! The connections of one worker, in a table indexed by user id.
 //!
-//! One hash lookup turns the id in a packet into a slot. Everything else,
+//! We choose the connection ids, so each contains its slot. Everything,
 //! including the passes over all connections, uses the slots directly.
 
+use crate::packet::Link;
 use crate::snapshot::SnapshotSender;
 use quiche::Connection;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::Instant;
 
+pub type Id = [u8; quiche::MAX_CONN_ID_LEN];
+
+/// Where the connection with this id is, if it exists.
+#[inline]
+pub fn slot_of(id: &Id) -> u32 {
+    u32::from_le_bytes([id[0], id[1], id[2], id[3]])
+}
+
+#[repr(align(64))]
 pub struct Session {
     pub conn: Connection,
+    /// How to reach the client.
+    pub link: Link,
     pub snapshot: SnapshotSender,
     /// The client misses the deltas from this number on.
     pub missing: Option<u32>,
@@ -18,8 +31,23 @@ pub struct Session {
     pub greeted: bool,
     /// In the ready queue already.
     queued: bool,
-    /// The connection id we chose, and the one the client used before that.
-    ids: [Vec<u8>; 2],
+    /// The connection id we chose.
+    id: Id,
+    /// The one the client used before it knew ours.
+    first_id: Vec<u8>,
+}
+
+impl Session {
+    /// Asking this connection for a packet would be in vain. That question is
+    /// expensive: quiche looks at all its parts to find nothing.
+    #[inline]
+    pub fn is_idle(&mut self) -> bool {
+        self.conn.is_established()
+            && !self.conn.is_draining()
+            && !self.conn.is_closed()
+            && self.conn.dgram_send_queue_len() == 0
+            && self.snapshot.is_done(&mut self.conn)
+    }
 }
 
 pub struct Connections {
@@ -30,7 +58,8 @@ pub struct Connections {
     timers: Vec<Option<Instant>>,
     /// Slots below `slots.len()` that are empty.
     free: Vec<u32>,
-    by_id: FxHashMap<Vec<u8>, u32>,
+    /// Only the ids that clients chose, for the handshake.
+    by_first_id: FxHashMap<Vec<u8>, u32>,
     /// Connections that may have packets to send, each at most once.
     ready: VecDeque<u32>,
     capacity: usize,
@@ -43,7 +72,7 @@ impl Connections {
             timers: Vec::with_capacity(capacity),
             free: Vec::new(),
             ready: VecDeque::with_capacity(capacity),
-            by_id: FxHashMap::with_capacity_and_hasher(2 * capacity, Default::default()),
+            by_first_id: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
             capacity,
         }
     }
@@ -60,19 +89,29 @@ impl Connections {
         self.len() == self.capacity
     }
 
-    /// Add a connection known by both ids. Returns its user id, or `None` if
-    /// the table is full.
-    pub fn insert(&mut self, conn: Connection, ids: [Vec<u8>; 2]) -> Option<u32> {
+    /// An id for the next connection: its slot, then random bytes.
+    pub fn next_id(&self) -> Id {
+        let slot = self.free.last().copied().unwrap_or(self.slots.len() as u32);
+        let mut id: Id = rand::random();
+        id[..4].copy_from_slice(&slot.to_le_bytes());
+        id
+    }
+
+    /// Add a connection with the id from `next_id`. Returns its user id, or
+    /// `None` if the table is full.
+    pub fn insert(&mut self, conn: Connection, id: Id, first_id: Vec<u8>) -> Option<u32> {
         if self.is_full() {
             return None;
         }
         let session = Some(Box::new(Session {
             conn,
+            link: Link::default(),
             snapshot: SnapshotSender::default(),
             missing: None,
             greeted: false,
             queued: false,
-            ids: ids.clone(),
+            id,
+            first_id: first_id.clone(),
         }));
         let slot = match self.free.pop() {
             Some(slot) => {
@@ -85,15 +124,20 @@ impl Connections {
                 self.slots.len() as u32 - 1
             }
         };
-        for id in ids {
-            self.by_id.insert(id, slot);
-        }
+        debug_assert_eq!(slot, slot_of(&id));
+        self.by_first_id.insert(first_id, slot);
         Some(slot)
     }
 
     #[inline]
     pub fn find(&self, id: &[u8]) -> Option<u32> {
-        self.by_id.get(id).copied()
+        if let Ok(id) = id.try_into()
+            && let Some(Some(session)) = self.slots.get(slot_of(id) as usize)
+            && session.id == *id
+        {
+            return Some(slot_of(id));
+        }
+        self.by_first_id.get(id).copied()
     }
 
     #[inline]
@@ -105,6 +149,25 @@ impl Connections {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (u32, &mut Session)> {
         let slots = self.slots.iter_mut().enumerate();
         slots.filter_map(|(slot, session)| Some((slot as u32, session.as_deref_mut()?)))
+    }
+
+    /// Start to load a session into the cache. The CPU goes on meanwhile.
+    #[inline]
+    pub fn prefetch(&self, slot: u32, lines: &[Range<usize>]) {
+        let Some(Some(session)) = self.slots.get(slot as usize) else {
+            return;
+        };
+        let start: *const Session = &**session;
+        for line in lines.iter().cloned().flatten() {
+            // SAFETY: a prefetch never fails, whatever the address.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                _mm_prefetch::<_MM_HINT_T0>(start.cast::<i8>().wrapping_add(line * 64))
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (start, line);
+        }
     }
 
     /// Something happened that may make a connection send: a packet from the
@@ -149,11 +212,9 @@ impl Connections {
         let Some(session) = self.slots.get_mut(slot as usize).and_then(Option::take) else {
             return;
         };
-        for id in session.ids {
-            // Another connection may have claimed the id a client chose.
-            if self.by_id.get(&id) == Some(&slot) {
-                self.by_id.remove(&id);
-            }
+        // Another connection may have claimed the id a client chose.
+        if self.by_first_id.get(&session.first_id) == Some(&slot) {
+            self.by_first_id.remove(&session.first_id);
         }
         self.timers[slot as usize] = None;
         self.free.push(slot);
@@ -202,24 +263,31 @@ mod tests {
         quiche::connect(None, &id, addr, addr, &mut config).unwrap()
     }
 
+    /// Insert a connection whose client chose `first_id`. Returns our id too.
+    fn insert(table: &mut Connections, first_id: u8) -> Option<(u32, Id)> {
+        let id = table.next_id();
+        Some((table.insert(connection(), id, cid(first_id))?, id))
+    }
+
     #[test]
     fn slots_are_found_and_reused() {
         let mut table = Connections::new(2);
-        let a = table.insert(connection(), [cid(1), cid(2)]).unwrap();
-        let b = table.insert(connection(), [cid(3), cid(4)]).unwrap();
-        assert_eq!(
-            (table.find(&cid(1)), table.find(&cid(2))),
-            (Some(a), Some(a))
-        );
-        assert_eq!(table.find(&cid(4)), Some(b));
+        let (a, id) = insert(&mut table, 1).unwrap();
+        let (b, _) = insert(&mut table, 2).unwrap();
+        assert_eq!((table.find(&id), table.find(&cid(1))), (Some(a), Some(a)));
+        assert_eq!(table.find(&cid(2)), Some(b));
         assert!(table.is_full());
-        assert_eq!(table.insert(connection(), [cid(5), cid(6)]), None);
-        assert_eq!(table.find(&cid(5)), None);
+        assert_eq!(insert(&mut table, 3), None);
+        assert_eq!(table.find(&cid(3)), None);
+        // The right slot is not enough.
+        let mut forged = id;
+        forged[19] ^= 1;
+        assert_eq!(table.find(&forged), None);
 
         table.remove(a);
         table.remove(a); // no effect
         assert_eq!(
-            (table.len(), table.find(&cid(1)), table.find(&cid(2))),
+            (table.len(), table.find(&id), table.find(&cid(1))),
             (1, None, None)
         );
         assert!(table.get_mut(a).is_none());
@@ -227,15 +295,16 @@ mod tests {
             table.iter_mut().map(|(slot, _)| slot).collect::<Vec<_>>(),
             [b]
         );
-        assert_eq!(table.insert(connection(), [cid(5), cid(6)]), Some(a));
-        assert_eq!(table.find(&cid(5)), Some(a));
+        let (slot, new_id) = insert(&mut table, 3).unwrap();
+        assert_eq!(slot, a);
+        assert_eq!((table.find(&new_id), table.find(&id)), (Some(a), None));
     }
 
     #[test]
     fn ready_connections_are_served_once_in_order() {
         let mut table = Connections::new(4);
         for n in 0..4 {
-            table.insert(connection(), [cid(2 * n), cid(2 * n + 1)]);
+            insert(&mut table, n).unwrap();
         }
         let drain =
             |table: &mut Connections| std::iter::from_fn(|| table.next_ready()).collect::<Vec<_>>();
@@ -257,7 +326,7 @@ mod tests {
         // A new user of a slot that was still queued is not served twice.
         table.mark_ready(0);
         table.remove(0);
-        assert_eq!(table.insert(connection(), [cid(50), cid(51)]), Some(0));
+        assert_eq!(insert(&mut table, 50).unwrap().0, 0);
         table.mark_ready(0);
         assert_eq!(drain(&mut table), [0]);
     }
@@ -265,7 +334,7 @@ mod tests {
     #[test]
     fn only_expired_timers_make_a_connection_ready() {
         let mut table = Connections::new(1);
-        let slot = table.insert(connection(), [cid(1), cid(2)]).unwrap();
+        let (slot, _) = insert(&mut table, 1).unwrap();
         let session = table.get_mut(slot).unwrap();
         session.conn.send(&mut [0; 1500]).unwrap();
         let resend_at = session.conn.timeout_instant().unwrap();
@@ -281,8 +350,8 @@ mod tests {
     #[test]
     fn a_claimed_id_survives_its_first_owner() {
         let mut table = Connections::new(2);
-        let a = table.insert(connection(), [cid(1), cid(9)]).unwrap();
-        let b = table.insert(connection(), [cid(2), cid(9)]).unwrap();
+        let (a, _) = insert(&mut table, 9).unwrap();
+        let (b, _) = insert(&mut table, 9).unwrap();
         table.remove(a);
         assert_eq!(table.find(&cid(9)), Some(b));
     }

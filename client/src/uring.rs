@@ -22,6 +22,10 @@ const SQ_ENTRIES: u32 = 1024;
 /// More than all receive buffers, so completions cannot overflow the queue.
 const CQ_ENTRIES: u32 = 4 * BUFFERS as u32;
 const MAX_WAIT: Duration = Duration::from_secs(1);
+/// Sleep until this many packets are here or MIN_WAIT is over. Waking up for
+/// each packet costs more than handling it.
+const WAIT_FOR: usize = 64;
+const MIN_WAIT: Duration = Duration::from_millis(1);
 /// `user_data` of buffer returns. Receives carry their socket index.
 const PROVIDE: u64 = u64::MAX;
 
@@ -97,7 +101,9 @@ impl Worker {
         }
         let wait = match self.engine.next_deadline() {
             _ if more => Duration::ZERO,
-            Some(at) => at.saturating_duration_since(Instant::now()).min(MAX_WAIT),
+            Some(at) => at
+                .saturating_duration_since(Instant::now())
+                .clamp(MIN_WAIT, MAX_WAIT),
             None => MAX_WAIT,
         };
         self.submit_and_wait(wait);
@@ -154,7 +160,7 @@ impl Worker {
     fn submit_and_wait(&mut self, wait: Duration) {
         let timeout = Timespec::from(wait);
         let args = SubmitArgs::new().timespec(&timeout);
-        if let Err(e) = self.ring.submitter().submit_with_args(1, &args) {
+        if let Err(e) = self.ring.submitter().submit_with_args(WAIT_FOR, &args) {
             match e.raw_os_error() {
                 Some(libc::ETIME | libc::EINTR | libc::EBUSY) => {}
                 _ => panic!("io_uring wait failed: {e}"),

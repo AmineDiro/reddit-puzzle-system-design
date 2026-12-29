@@ -87,10 +87,9 @@ counters! {
         dgram_enqueue_too_large,
         /// Datagram enqueue refused for any other reason (e.g. handshaking).
         dgram_enqueue_other_error,
-        /// Receives that failed because no buffer was provided (ENOBUFS).
+        /// Packets lost because the worker was too slow to take them.
         rx_buffers_exhausted,
         rx_errors,
-        tx_errors,
         tx_pool_exhausted,
         /// Snapshots started, one per client that needed one.
         snapshots_sent,
