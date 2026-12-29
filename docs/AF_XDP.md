@@ -523,6 +523,36 @@ So we have not reached the limit of the server yet.
 
 The card may interrupt each core at most 2,000 times per second (`coalesce500`).
 
+### How far does a 4-core server go?
+
+One E5-1620 v4 (4 cores, 8 threads, 82599 card, zero copy) with 1 master and 7 workers:
+all threads are in use. Two more of these machines play the players, 2 to 100 ms away,
+one paint per player every 5 minutes. `coalesce500`, 4 KB frames.
+
+| Players | 50% / 99% of paints visible within | Up to date | Packets per player and second | Sent | |
+|---|---|---|---|---|---|
+| **79,872** | 200 / **300 ms** | 100% | 10.0 | 0.9 Gbit/s | full speed, 3 runs |
+| 99,840 | 300 / 500 ms | 100% | 8.0 | 1.3 Gbit/s | later, nothing lost |
+| **150,000** | 300 / **500 ms** | 100% | 5.0 | 2.6 Gbit/s | later, nothing lost |
+| 200,016 | 500 / 750 ms | 100% | 3.5 | 4.4 Gbit/s | slow, but works |
+| 249,984 | 750 / 1,500 ms | 89% | 4.4 | 7.9 Gbit/s | too much |
+| 300,000 | 5,000 / 10,000 ms | 74% | 4.1 | 9.3 Gbit/s | broken |
+
+One run each, except the first. With 82,368 players, 99% already took 500 ms, and the
+card dropped 18,810 packets.
+
+**Above 80,000 players the CPU is full.** A worker then comes back to a player only
+after the next update is there, and quiche puts both into one packet. That is cheaper
+than two packets, so the server keeps up, but paints are visible later. Up to 150,000,
+each player still gets all 10 updates per second.
+
+**After that the network gets full.** More players paint more, and everybody gets every
+paint: twice the players is almost four times the traffic.
+
+One of these machines can play about 60,000 players, after three changes: start Linux
+with `mitigations=off`, use jemalloc, and compile with `lto=fat` and
+`codegen-units=1`. The server keeps its protections.
+
 ### Fewer questions to quiche
 
 After the runs above, we found that the server called `conn.send()` three times per
@@ -543,6 +573,14 @@ paints were visible within 300 ms:
 
 With 48,384 players the load generator was full (96%). The server was at 64%.
 
+After this change the server reads less of a session when an ACK arrives, 43 cache lines
+instead of 58, so we recorded the prefetch list again. With 48,384 players and 7 workers,
+two runs each:
+
+| | Old list | New list | |
+|---|---|---|---|
+| Cycles per update, with its ACK | 23,780 | 23,060 | **3% less** |
+| Cache misses per update | 229 | 215 | **6% less** |
 
 | Laptop, 12,000 distant players, 2 workers | Before | Now |
 |---|---|---|
