@@ -4,6 +4,8 @@ pub mod connections;
 pub mod const_settings;
 pub mod cooldown;
 pub mod delta;
+#[cfg(target_os = "linux")]
+pub mod disk;
 pub mod hot_lines;
 pub mod master;
 #[cfg(target_os = "linux")]

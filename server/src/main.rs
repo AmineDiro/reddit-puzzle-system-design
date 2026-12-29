@@ -4,6 +4,7 @@ compile_error!("the server needs Linux; elsewhere only the tests work: cargo tes
 use server::canvas::Canvas;
 use server::config::{Config, USAGE};
 use server::const_settings::print_mem_footprint;
+use server::disk::Disk;
 use server::master::{MasterCore, PixelWrite};
 use server::nic::Filter;
 use server::spsc::SpscRingBuffer;
@@ -112,8 +113,21 @@ fn main() {
     }
 
     // Initialize Master
-    let canvas = Canvas::new();
-    let master = MasterCore::new(worker_queues, canvas, updates, config.broadcast_interval_ms);
+    let mut canvas = Canvas::new();
+    let disk = config.canvas_file.map(|path| {
+        let disk = Disk::open(&path).unwrap_or_else(|e| {
+            eprintln!("Cannot use the canvas file {}: {e}", path.display());
+            std::process::exit(1);
+        });
+        let painted = disk.pixels().iter().filter(|&&color| color != 0).count();
+        println!("Canvas file {}: {painted} painted pixels", path.display());
+        disk
+    });
+    if let Some(disk) = &disk {
+        canvas.load(disk.pixels());
+    }
+    let mut master = MasterCore::new(worker_queues, canvas, updates, config.broadcast_interval_ms);
+    master.disk = disk;
 
     // Spawned before the main thread is pinned, so it does not share its core.
     if let Some(dir) = config.stats_dir {

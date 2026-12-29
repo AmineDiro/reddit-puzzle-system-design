@@ -2,6 +2,8 @@ use crate::canvas::Canvas;
 use crate::const_settings::MASTER_BATCH_DRAIN;
 use crate::spsc::SpscRingBuffer;
 use crate::updates::{Publisher, UpdateLog};
+#[cfg(target_os = "linux")]
+use crate::{const_settings::SAVE_INTERVAL, disk::Disk};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,6 +87,9 @@ pub struct MasterCore {
     pub canvas: Canvas,
     publisher: Publisher,
     broadcast_interval: Duration,
+    /// Where the canvas is saved, if anywhere.
+    #[cfg(target_os = "linux")]
+    pub disk: Option<Disk>,
 }
 
 impl MasterCore {
@@ -99,6 +104,8 @@ impl MasterCore {
             canvas,
             publisher: Publisher::new(updates, broadcast_interval_ms),
             broadcast_interval: Duration::from_millis(broadcast_interval_ms),
+            #[cfg(target_os = "linux")]
+            disk: None,
         }
     }
 
@@ -108,6 +115,8 @@ impl MasterCore {
             // Successfully pinned
         }
         let mut last_broadcast = Instant::now();
+        #[cfg(target_os = "linux")]
+        let mut last_save = last_broadcast;
 
         loop {
             for worker_queue in &self.workers {
@@ -126,6 +135,13 @@ impl MasterCore {
             if now - last_broadcast >= self.broadcast_interval {
                 self.publisher.publish(&mut self.canvas);
                 last_broadcast = now;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(disk) = &mut self.disk
+                && now - last_save >= SAVE_INTERVAL
+            {
+                disk.save(self.canvas.pixels());
+                last_save = now;
             }
 
             std::hint::spin_loop();
