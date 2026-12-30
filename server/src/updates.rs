@@ -1,17 +1,21 @@
 //! Hands what the master publishes to all workers.
 //!
-//! The master encodes every update once. Workers share it through an `Arc`
-//! and only copy its datagrams into the queues of their connections.
+//! The master encodes every update once and puts an `Arc` of it into the queue
+//! of each worker. Workers only copy its datagrams into the queues of their
+//! connections. Nobody waits for anybody, so there is no lock.
 
 use crate::canvas::Canvas;
-use crate::const_settings::{CANVAS_SIZE, FIRST_HEARTBEAT_MS, HEARTBEAT_INTERVAL_MS};
+use crate::const_settings::{
+    CANVAS_SIZE, FIRST_HEARTBEAT_MS, HEARTBEAT_INTERVAL_MS, UPDATE_QUEUE_LEN,
+};
 use crate::delta::Deltas;
+use crate::spsc::SpscRingBuffer;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Updates kept for clients that lost some, and for workers that fall behind:
-/// one minute with the default interval. Who misses more gets a snapshot.
+/// Updates a worker keeps for clients that lost some: one minute with the
+/// default interval. Who misses more gets a snapshot.
 pub const HISTORY: usize = 600;
 
 /// One publication. Never changes.
@@ -54,48 +58,53 @@ pub fn merge(updates: &[Arc<Update>], first: u32) -> Option<Arc<[u8]>> {
     Some(bytes.into())
 }
 
-#[derive(Default)]
-pub struct UpdateLog {
-    version: AtomicU64,
-    recent: Mutex<VecDeque<Arc<Update>>>,
-    snapshot_wanted: AtomicBool,
+type UpdateQueue = SpscRingBuffer<Arc<Update>, UPDATE_QUEUE_LEN>;
+
+/// One worker's side of the `Publisher`.
+pub struct Updates {
+    queue: Arc<UpdateQueue>,
+    /// The last ones, without a gap.
+    recent: VecDeque<Arc<Update>>,
+    snapshot_wanted: Arc<AtomicBool>,
 }
 
-impl UpdateLog {
-    /// The updates after version `seen`. Takes the lock only if there are any.
+impl Updates {
+    /// Everything published since the last call.
     #[inline]
-    pub fn since(&self, seen: u64) -> Vec<Arc<Update>> {
-        if self.version.load(Ordering::Acquire) == seen {
-            return Vec::new();
+    pub fn take(&mut self) -> Vec<Arc<Update>> {
+        std::iter::from_fn(|| self.queue.pop()).collect()
+    }
+
+    /// Remember `updates`, which were sent, for clients that lost them.
+    pub fn keep(&mut self, updates: Vec<Arc<Update>>) {
+        for update in updates {
+            let last = self.recent.back();
+            if last.is_some_and(|last| last.version + 1 != update.version) {
+                self.recent.clear(); // the queue was full: we have missed some
+            }
+            if self.recent.len() == HISTORY {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(update);
         }
-        let recent = self.recent.lock().unwrap();
-        recent
-            .iter()
-            .filter(|u| u.version > seen)
-            .cloned()
-            .collect()
+    }
+
+    pub fn recent(&mut self) -> &[Arc<Update>] {
+        self.recent.make_contiguous()
     }
 
     /// Ask for a snapshot in an update published after this call.
     pub fn request_snapshot(&self) {
         self.snapshot_wanted.store(true, Ordering::Release);
     }
-
-    fn push(&self, update: Update) {
-        let version = update.version;
-        let update = Arc::new(update);
-        let mut recent = self.recent.lock().unwrap();
-        let expired = (recent.len() == HISTORY).then(|| recent.pop_front());
-        recent.push_back(update);
-        drop(recent);
-        self.version.store(version, Ordering::Release);
-        drop(expired); // frees memory, so not under the lock
-    }
 }
 
-/// The master's side of an `UpdateLog`.
+/// The master's side.
 pub struct Publisher {
-    log: Arc<UpdateLog>,
+    /// One for each worker.
+    queues: Vec<Arc<UpdateQueue>>,
+    /// Any worker sets it.
+    snapshot_wanted: Arc<AtomicBool>,
     version: u64,
     next_sequence: u32,
     /// Publications since something changed.
@@ -107,15 +116,27 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    pub fn new(log: Arc<UpdateLog>, interval_ms: u64) -> Self {
+    pub fn new(interval_ms: u64) -> Self {
         Self {
-            log,
+            queues: Vec::new(),
+            snapshot_wanted: Arc::default(),
             version: 0,
             next_sequence: 0,
             quiet: 0,
             heartbeats: [FIRST_HEARTBEAT_MS, HEARTBEAT_INTERVAL_MS]
                 .map(|ms| ms.div_ceil(interval_ms)),
             runs: vec![0; CANVAS_SIZE * 2].into_boxed_slice(),
+        }
+    }
+
+    /// For one more worker. It gets everything published from now on.
+    pub fn subscribe(&mut self) -> Updates {
+        let queue = Arc::new(UpdateQueue::new());
+        self.queues.push(queue.clone());
+        Updates {
+            queue,
+            recent: VecDeque::with_capacity(HISTORY),
+            snapshot_wanted: self.snapshot_wanted.clone(),
         }
     }
 
@@ -130,7 +151,7 @@ impl Publisher {
         let heartbeat = self.quiet == first || (self.quiet > 0 && self.quiet.is_multiple_of(every));
 
         // Read before the canvas is encoded: whoever asks later gets the next.
-        let wanted = self.log.snapshot_wanted.swap(false, Ordering::AcqRel);
+        let wanted = self.snapshot_wanted.swap(false, Ordering::AcqRel);
         let snapshot = wanted.then(|| {
             let len = rle_compress(canvas.pixels(), &mut self.runs);
             let bytes = protocol::stream_header(next, protocol::CANVAS)
@@ -138,13 +159,17 @@ impl Publisher {
                 .chain(self.runs[..len].iter().copied());
             Arc::from_iter(bytes)
         });
-        self.log.push(Update {
+        let update = Arc::new(Update {
             version: self.version,
             deltas,
             first: start,
             heartbeat: heartbeat.then(|| protocol::heartbeat(next)),
             snapshot,
         });
+        for queue in &self.queues {
+            // Full if the worker is stuck. It notices the gap later.
+            let _ = queue.push(update.clone());
+        }
     }
 }
 
@@ -222,10 +247,9 @@ mod tests {
     use protocol::Message;
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
-    fn setup() -> (Canvas, Arc<UpdateLog>, Publisher) {
-        let log = Arc::new(UpdateLog::default());
-        let publisher = Publisher::new(log.clone(), 100);
-        (Canvas::new(), log, publisher)
+    fn setup() -> (Canvas, Updates, Publisher) {
+        let mut publisher = Publisher::new(100);
+        (Canvas::new(), publisher.subscribe(), publisher)
     }
 
     /// The numbers and entries in the deltas of `updates`.
@@ -242,26 +266,29 @@ mod tests {
 
     #[test]
     fn updates_are_numbered_across_publications() {
-        let (mut canvas, log, mut publisher) = setup();
-        assert!(log.since(0).is_empty());
+        let (mut canvas, mut worker, mut publisher) = setup();
+        assert!(worker.take().is_empty());
         for color in 1..=3 {
             canvas.set_pixel(0, 0, color);
             publisher.publish(&mut canvas);
         }
         publisher.publish(&mut canvas); // nothing changed
-        let updates = log.since(1);
+        let updates = worker.take();
         assert_eq!(
             updates.iter().map(|u| u.version).collect::<Vec<_>>(),
-            [2, 3, 4]
+            [1, 2, 3, 4]
         );
-        assert_eq!(decode(&updates), [(1, vec![(0, 2)]), (2, vec![(0, 3)])]);
-        assert!(log.since(4).is_empty());
+        assert_eq!(
+            decode(&updates[1..]),
+            [(1, vec![(0, 2)]), (2, vec![(0, 3)])]
+        );
+        assert!(worker.take().is_empty());
     }
 
     #[test]
     fn a_merge_equals_all_missed_updates() {
         let mut rng = StdRng::seed_from_u64(1);
-        let (mut canvas, log, mut publisher) = setup();
+        let (mut canvas, mut worker, mut publisher) = setup();
         // The canvas as it was before each update.
         let mut before = Vec::new();
         for round in 0..40 {
@@ -272,7 +299,7 @@ mod tests {
             }
             publisher.publish(&mut canvas);
         }
-        let updates = log.since(0);
+        let updates = worker.take();
         for (update, mut replica) in updates.iter().zip(before) {
             let merged = merge(&updates, update.first).unwrap();
             let (header, entries) = merged.split_at(protocol::HEADER_LEN);
@@ -291,17 +318,17 @@ mod tests {
 
     #[test]
     fn snapshots_come_on_demand_and_match_the_canvas() {
-        let (mut canvas, log, mut publisher) = setup();
+        let (mut canvas, mut worker, mut publisher) = setup();
         canvas.set_pixel(10, 10, 255);
         publisher.publish(&mut canvas);
         canvas.set_pixel(11, 10, 254);
-        log.request_snapshot();
-        log.request_snapshot();
+        worker.request_snapshot();
+        worker.request_snapshot();
         publisher.publish(&mut canvas);
         publisher.publish(&mut canvas);
-        let updates = log.since(1);
-        assert!(updates[1].snapshot.is_none());
-        let snapshot = updates[0].snapshot.as_ref().unwrap();
+        let updates = worker.take();
+        assert!(updates[0].snapshot.is_none() && updates[2].snapshot.is_none());
+        let snapshot = updates[1].snapshot.as_ref().unwrap();
         let (next, runs) = snapshot.split_at(5);
         assert_eq!(next, protocol::stream_header(2, protocol::CANVAS)); // deltas 0 and 1 are included
         let mut decoded = vec![9; CANVAS_SIZE];
@@ -311,13 +338,13 @@ mod tests {
 
     #[test]
     fn heartbeats_follow_the_last_change() {
-        let (mut canvas, log, mut publisher) = setup();
+        let (mut canvas, mut worker, mut publisher) = setup();
         canvas.set_pixel(0, 0, 1);
         publisher.publish(&mut canvas);
         for _ in 0..HISTORY - 1 {
             publisher.publish(&mut canvas);
         }
-        let updates = log.since(1);
+        let updates = worker.take();
         let beats: Vec<_> = updates.iter().filter(|u| u.heartbeat.is_some()).collect();
         assert_eq!(beats[0].version, 1 + 10);
         assert_eq!(beats[0].heartbeat, Some(protocol::heartbeat(1)));
@@ -325,33 +352,59 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_worker_gets_the_recent_updates() {
-        let (mut canvas, log, mut publisher) = setup();
+    fn a_worker_keeps_the_recent_updates() {
+        let (mut canvas, mut worker, mut publisher) = setup();
         for i in 0..800 {
             canvas.set_pixel(i, 0, 1);
             publisher.publish(&mut canvas);
+            let new = worker.take();
+            worker.keep(new);
         }
-        let updates = log.since(3);
-        assert_eq!(updates.len(), HISTORY);
-        assert_eq!(updates.last().unwrap().version, 800);
-        // The gap between 2 and the first number tells clients about the loss.
-        assert_eq!(decode(&updates)[0].0, 800 - HISTORY as u32);
+        assert_eq!(worker.recent().len(), HISTORY);
+        assert_eq!(worker.recent().last().unwrap().version, 800);
+        let oldest = 800 - HISTORY as u32;
+        assert!(merge(worker.recent(), oldest).is_some());
+        assert!(merge(worker.recent(), oldest - 1).is_none());
+    }
+
+    #[test]
+    fn a_stuck_worker_never_repairs_across_the_gap() {
+        let (mut canvas, mut worker, mut publisher) = setup();
+        let lost = 5;
+        for i in 0..UPDATE_QUEUE_LEN + lost {
+            canvas.set_pixel(i % 1000, i / 1000, 1);
+            publisher.publish(&mut canvas);
+        }
+        let updates = worker.take();
+        assert_eq!(updates.len(), UPDATE_QUEUE_LEN);
+        worker.keep(updates);
+        canvas.set_pixel(0, 5, 1);
+        publisher.publish(&mut canvas);
+        let updates = worker.take();
+        worker.keep(updates);
+        let next = (UPDATE_QUEUE_LEN + lost) as u32;
+        assert_eq!(worker.recent().len(), 1);
+        assert!(merge(worker.recent(), next).is_some());
+        assert!(merge(worker.recent(), next - 1).is_none());
     }
 
     #[test]
     fn concurrent_workers_see_every_update_in_order() {
-        let (mut canvas, log, mut publisher) = setup();
+        let (mut canvas, first, mut publisher) = setup();
+        let workers = [first, publisher.subscribe(), publisher.subscribe()];
         std::thread::scope(|scope| {
-            for _ in 0..3 {
-                scope.spawn(|| {
-                    let (mut seen, mut last_color) = (0, 0);
-                    while last_color < 200 {
-                        let updates = log.since(seen);
-                        for (_, entries) in decode(&updates) {
-                            assert!(entries[0].1 > last_color);
-                            last_color = entries[0].1;
+            for mut worker in workers {
+                scope.spawn(move || {
+                    let mut seen = 0;
+                    while seen < 200 {
+                        for update in worker.take() {
+                            seen += 1;
+                            assert_eq!(update.version, seen);
+                            assert_eq!(
+                                decode(&[update]),
+                                [(seen as u32 - 1, vec![(0, seen as u8)])]
+                            );
                         }
-                        seen = updates.last().map_or(seen, |u| u.version);
                     }
                 });
             }

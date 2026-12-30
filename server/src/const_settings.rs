@@ -55,6 +55,10 @@ pub const BROADCAST_INTERVAL_MS: u64 = 100;
 /// paints since.
 pub const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Updates that can wait for a worker. If it is stuck for longer, it misses some
+/// and its clients get a snapshot. A power of two.
+pub const UPDATE_QUEUE_LEN: usize = 1024;
+
 /// When nothing changes, clients get a heartbeat with the number of the next
 /// delta, so that they notice if the last one was lost: once after the first
 /// time, then regularly (milliseconds).

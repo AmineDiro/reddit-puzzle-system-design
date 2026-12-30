@@ -254,7 +254,7 @@ mod tests {
     use super::*;
     use crate::canvas::Canvas;
     use crate::const_settings::{BROADCAST_CHUNK_SIZE, CANVAS_SIZE};
-    use crate::updates::{Publisher, UpdateLog};
+    use crate::updates::Publisher;
     use protocol::{Message, Tracker};
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use std::collections::HashMap;
@@ -430,21 +430,23 @@ mod tests {
     fn a_client_converges_despite_packet_loss() {
         let mut rng = StdRng::seed_from_u64(1);
         let mut server = server();
-        let log = Arc::new(UpdateLog::default());
-        let mut publisher = Publisher::new(log.clone(), 100);
+        let mut publisher = Publisher::new(100);
+        let mut updates = publisher.subscribe();
         let mut canvas = Canvas::new();
         for _ in 0..60_000 {
             let (x, y) = (rng.gen_range(0..1000), rng.gen_range(0..1000));
             canvas.set_pixel(x, y, rng.r#gen());
         }
-        publisher.publish(&mut canvas); // before the client joins
+        publisher.publish(&mut canvas);
+        let before = updates.take(); // before the client joins
+        updates.keep(before);
 
         let mut client = connect(&mut server, 1000, 8);
         assert_eq!(server.awaiting_snapshot, [0]);
         let mut replica = vec![0; CANVAS_SIZE];
         let mut tracker: Tracker<Vec<(u32, u8)>> = Tracker::new(0);
         let (mut streams, mut snapshots, mut losses) = (HashMap::new(), 0, 0);
-        let (mut seen, mut caught_up, mut buf) = (1, 0, vec![0; 65_536]);
+        let (mut caught_up, mut buf) = (0, vec![0; 65_536]);
 
         // Paint for 100 rounds, then let the client catch up. Tracker time
         // runs faster than real time, which QUIC needs for its own timers.
@@ -460,11 +462,11 @@ mod tests {
                 break;
             }
             if !server.awaiting_snapshot.is_empty() {
-                log.request_snapshot();
+                updates.request_snapshot();
             }
             publisher.publish(&mut canvas);
-            for update in log.since(seen) {
-                seen = update.version;
+            let new = updates.take();
+            for update in &new {
                 let session = server.connections.get_mut(0).unwrap();
                 for datagram in update
                     .deltas
@@ -478,8 +480,10 @@ mod tests {
                 }
             }
             // At the end the server has forgotten what the client misses.
-            let kept = if round < 60 { 0 } else { seen - 1 };
-            caught_up += server.catch_up(&log.since(kept));
+            updates.keep(new);
+            let recent = updates.recent();
+            let forgotten = if round < 60 { 0 } else { recent.len() - 1 };
+            caught_up += server.catch_up(&recent[forgotten..]);
             exchange(
                 &mut server,
                 &mut client,

@@ -6,10 +6,9 @@ use server::const_settings::print_mem_footprint;
 use server::disk::Disk;
 use server::master::MasterCore;
 use server::nic::Filter;
-use server::paint::PixelWrite;
-use server::spsc::SpscRingBuffer;
+use server::paint::PaintQueue;
 use server::stats::{self, WorkerStats};
-use server::updates::UpdateLog;
+use server::updates::Publisher;
 use server::worker::WorkerCore;
 use std::sync::Arc;
 
@@ -98,16 +97,16 @@ fn main() {
 
     let mut worker_stats = Vec::with_capacity(worker_cores.len());
 
-    let updates = Arc::new(UpdateLog::default());
+    let mut publisher = Publisher::new(config.broadcast_interval_ms);
 
     // Initialize Workers
     for &core_id in &worker_cores {
-        let queue = Arc::new(SpscRingBuffer::<PixelWrite>::new());
+        let queue = Arc::new(PaintQueue::new());
         worker_queues.push(queue.clone());
         let stats = Arc::new(WorkerStats::default());
         worker_stats.push((stats.clone(), queue.clone()));
         workers.push((
-            WorkerCore::new(queue, updates.clone(), &config, stats),
+            WorkerCore::new(queue, publisher.subscribe(), &config, stats),
             core_id,
         ));
     }
@@ -122,7 +121,7 @@ fn main() {
         println!("Canvas file {}: {painted} painted pixels", path.display());
         disk
     });
-    let master = MasterCore::new(worker_queues, disk, updates, config.broadcast_interval_ms);
+    let master = MasterCore::new(worker_queues, disk, publisher, config.broadcast_interval_ms);
 
     // Spawned before the main thread is pinned, so it does not share its core.
     if let Some(dir) = config.stats_dir {

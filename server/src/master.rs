@@ -1,14 +1,13 @@
 use crate::canvas::Canvas;
 use crate::const_settings::{MASTER_BATCH_DRAIN, SAVE_INTERVAL};
 use crate::disk::Disk;
-use crate::paint::PixelWrite;
-use crate::spsc::SpscRingBuffer;
-use crate::updates::{Publisher, UpdateLog};
+use crate::paint::PaintQueue;
+use crate::updates::Publisher;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct MasterCore {
-    workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
+    workers: Vec<Arc<PaintQueue>>,
     canvas: Canvas,
     publisher: Publisher,
     broadcast_interval: Duration,
@@ -19,9 +18,9 @@ pub struct MasterCore {
 impl MasterCore {
     /// Continues with the canvas on `disk`, or starts with a blank one.
     pub fn new(
-        workers: Vec<Arc<SpscRingBuffer<PixelWrite>>>,
+        workers: Vec<Arc<PaintQueue>>,
         disk: Option<Disk>,
-        updates: Arc<UpdateLog>,
+        publisher: Publisher,
         broadcast_interval_ms: u64,
     ) -> Self {
         let mut canvas = Canvas::new();
@@ -31,7 +30,7 @@ impl MasterCore {
         Self {
             workers,
             canvas,
-            publisher: Publisher::new(updates, broadcast_interval_ms),
+            publisher,
             broadcast_interval: Duration::from_millis(broadcast_interval_ms),
             disk,
         }

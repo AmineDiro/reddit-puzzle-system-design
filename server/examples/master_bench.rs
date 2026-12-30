@@ -7,9 +7,8 @@
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use server::master::MasterCore;
-use server::paint::PixelWrite;
-use server::spsc::SpscRingBuffer;
-use server::updates::UpdateLog;
+use server::paint::{PaintQueue, PixelWrite};
+use server::updates::{Publisher, Updates};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread::{sleep, spawn};
@@ -21,7 +20,7 @@ const MEASURE: Duration = Duration::from_secs(3);
 /// More threads than fast cores would measure the scheduler.
 const PAINTERS: usize = 8;
 
-type Queue = Arc<SpscRingBuffer<PixelWrite>>;
+type Queue = Arc<PaintQueue>;
 
 fn random_paint(rng: &mut StdRng) -> PixelWrite {
     PixelWrite {
@@ -51,13 +50,13 @@ fn paint(queues: Vec<Queue>, rate: u64, seed: u64, pushed: &AtomicU64, full: &At
 }
 
 /// Read updates like a worker. Returns how long the reads with news took.
-fn read(log: &UpdateLog) -> Vec<Duration> {
-    let (end, mut seen, mut times) = (Instant::now() + WARMUP + MEASURE, 0, Vec::new());
+fn read(mut updates: Updates) -> Vec<Duration> {
+    let (end, mut times) = (Instant::now() + WARMUP + MEASURE, Vec::new());
     while Instant::now() < end {
         let start = Instant::now();
-        if let Some(update) = log.since(seen).last() {
+        let new = updates.take();
+        if !new.is_empty() {
             times.push(start.elapsed());
-            seen = update.version;
         }
         sleep(Duration::from_micros(500));
     }
@@ -83,8 +82,13 @@ fn main() {
     }
     let empty_round = start.elapsed().as_secs_f64() * 1e9 / 1e4;
 
-    let log = Arc::new(UpdateLog::default());
-    let master = MasterCore::new(queues.clone(), None, log.clone(), INTERVAL_MS);
+    let mut publisher = Publisher::new(INTERVAL_MS);
+    let mut updates = publisher.subscribe();
+    // Flat out there is no core left for the readers.
+    let readers: Vec<_> = (0..if rate > 0 { workers } else { 0 })
+        .map(|_| publisher.subscribe())
+        .collect();
+    let master = MasterCore::new(queues.clone(), None, publisher, INTERVAL_MS);
     spawn(move || master.run(0));
 
     let [pushed, full] = [(); 2].map(|_| &*Box::leak(Box::new(AtomicU64::new(0))));
@@ -93,20 +97,19 @@ fn main() {
         let own = queues.iter().skip(i).step_by(painters).cloned().collect();
         spawn(move || paint(own, rate / painters as u64, i as u64, pushed, full));
     }
-    // Flat out there is no core left for the readers.
-    let readers: Vec<_> = (0..if rate > 0 { workers } else { 0 })
-        .map(|_| log.clone())
-        .map(|log| spawn(move || read(&log)))
+    let readers: Vec<_> = readers
+        .into_iter()
+        .map(|updates| spawn(move || read(updates)))
         .collect();
 
     // What the master took: pushed and no longer queued.
     let taken = || pushed.load(Relaxed) - queues.iter().map(|q| q.len() as u64).sum::<u64>();
     sleep(WARMUP);
     let (start, before) = (Instant::now(), taken());
-    let (mut version, mut published, mut gaps) = (log.since(0).len() as u64, start, Vec::new());
+    updates.take();
+    let (mut published, mut gaps) = (start, Vec::new());
     while start.elapsed() < MEASURE {
-        if let Some(update) = log.since(version).last() {
-            version = update.version;
+        if !updates.take().is_empty() {
             gaps.push(published.elapsed());
             published = Instant::now();
         }
