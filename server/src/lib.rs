@@ -7,6 +7,7 @@ pub mod delta;
 #[cfg(target_os = "linux")]
 pub mod disk;
 pub mod hot_lines;
+#[cfg(target_os = "linux")]
 pub mod master;
 #[cfg(target_os = "linux")]
 pub mod nic;

@@ -6,7 +6,7 @@
 //! per second and appends the cumulative values to CSV files. Rates are derived
 //! offline, which makes a missed sample harmless.
 
-use crate::master::PixelWrite;
+use crate::paint::PixelWrite;
 use crate::spsc::SpscRingBuffer;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};

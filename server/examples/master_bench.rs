@@ -6,8 +6,8 @@
 //! 0 paints/s means as many as possible.
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use server::canvas::Canvas;
-use server::master::{MasterCore, PixelWrite};
+use server::master::MasterCore;
+use server::paint::PixelWrite;
 use server::spsc::SpscRingBuffer;
 use server::updates::UpdateLog;
 use std::sync::Arc;
@@ -84,7 +84,7 @@ fn main() {
     let empty_round = start.elapsed().as_secs_f64() * 1e9 / 1e4;
 
     let log = Arc::new(UpdateLog::default());
-    let master = MasterCore::new(queues.clone(), Canvas::new(), log.clone(), INTERVAL_MS);
+    let master = MasterCore::new(queues.clone(), None, log.clone(), INTERVAL_MS);
     spawn(move || master.run(0));
 
     let [pushed, full] = [(); 2].map(|_| &*Box::leak(Box::new(AtomicU64::new(0))));

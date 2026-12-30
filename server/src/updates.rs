@@ -6,7 +6,6 @@
 use crate::canvas::Canvas;
 use crate::const_settings::{CANVAS_SIZE, FIRST_HEARTBEAT_MS, HEARTBEAT_INTERVAL_MS};
 use crate::delta::Deltas;
-use crate::master::rle_compress;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -147,6 +146,74 @@ impl Publisher {
             snapshot,
         });
     }
+}
+
+#[inline(always)]
+fn rle_compress(src: &[u8], dst: &mut [u8]) -> usize {
+    if src.is_empty() {
+        return 0;
+    }
+    let mut src_idx = 0;
+    let mut dst_idx = 0;
+    let len = src.len();
+
+    while src_idx < len {
+        let color = src[src_idx];
+        let mut count = 1;
+        src_idx += 1;
+
+        // SIMD optimization for x86_64
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                unsafe {
+                    use std::arch::x86_64::*;
+                    let color_vec = _mm256_set1_epi8(color as i8);
+                    while src_idx + 32 <= len && count + 32 <= 255 {
+                        let chunk = _mm256_loadu_si256(src.as_ptr().add(src_idx) as *const __m256i);
+                        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, color_vec)) as u32;
+                        if mask == 0xFFFFFFFF {
+                            count += 32;
+                            src_idx += 32;
+                        } else {
+                            let matching = (!mask).trailing_zeros() as usize;
+                            count += matching;
+                            src_idx += matching;
+                            break;
+                        }
+                    }
+                }
+            } else if is_x86_feature_detected!("sse2") {
+                unsafe {
+                    use std::arch::x86_64::*;
+                    let color_vec = _mm_set1_epi8(color as i8);
+                    while src_idx + 16 <= len && count + 16 <= 255 {
+                        let chunk = _mm_loadu_si128(src.as_ptr().add(src_idx) as *const __m128i);
+                        let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, color_vec)) as u32;
+                        if mask == 0xFFFF {
+                            count += 16;
+                            src_idx += 16;
+                        } else {
+                            let matching = (!mask).trailing_zeros() as usize;
+                            count += matching;
+                            src_idx += matching;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        while src_idx < len && src[src_idx] == color && count < 255 {
+            count += 1;
+            src_idx += 1;
+        }
+
+        dst[dst_idx] = count as u8;
+        dst[dst_idx + 1] = color;
+        dst_idx += 2;
+    }
+    dst_idx
 }
 
 #[cfg(test)]

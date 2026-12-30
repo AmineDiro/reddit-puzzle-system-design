@@ -2,9 +2,15 @@
 
 use crate::const_settings::{CANVAS_HEIGHT, CANVAS_WIDTH, MAX_CONNECTIONS_PER_WORKER};
 use crate::cooldown::CooldownArray;
-use crate::master::PixelWrite;
 use crate::spsc::SpscRingBuffer;
 use crate::timing_wheel::TimingWheel;
+
+#[derive(Clone, Copy)]
+pub struct PixelWrite {
+    pub x: u16,
+    pub y: u16,
+    pub color: u8,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {

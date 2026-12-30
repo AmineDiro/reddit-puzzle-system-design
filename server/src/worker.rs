@@ -7,9 +7,9 @@ use crate::const_settings::{
     WORKER_WAIT_FOR,
 };
 use crate::hot_lines;
-use crate::master::PixelWrite;
 use crate::nic::{Filter, Nic};
 use crate::packet;
+use crate::paint::PixelWrite;
 use crate::paint::{Outcome, PaintGate};
 use crate::spsc::SpscRingBuffer;
 use crate::stats::WorkerStats;

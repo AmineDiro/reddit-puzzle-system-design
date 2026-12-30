@@ -6,8 +6,8 @@ use crate::const_settings::{
     QUIC_INITIAL_MAX_STREAM_DATA_UNI, QUIC_INITIAL_MAX_STREAMS_BIDI, QUIC_INITIAL_MAX_STREAMS_UNI,
 };
 use crate::hot_lines;
-use crate::master::PixelWrite;
 use crate::packet::Link;
+use crate::paint::PixelWrite;
 use crate::updates::{Update, merge};
 use quiche::RecvInfo;
 use rustc_hash::FxHashMap;
