@@ -7,25 +7,22 @@ use crate::const_settings::{
     WORKER_WAIT_FOR,
 };
 use crate::hot_lines;
-use crate::master::PixelWrite;
 use crate::nic::{Filter, Nic};
 use crate::packet;
-use crate::paint::{Outcome, PaintGate};
-use crate::spsc::SpscRingBuffer;
+use crate::paint::{Outcome, PaintGate, PaintQueue};
 use crate::stats::WorkerStats;
 use crate::transport::TransportState;
-use crate::updates::{Update, UpdateLog};
+use crate::updates::{Update, Updates};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xdp::Packet;
 
 pub struct WorkerCore {
-    master_queue: Arc<SpscRingBuffer<PixelWrite>>,
+    master_queue: Arc<PaintQueue>,
     gate: PaintGate,
     transport: TransportState,
-    updates: Arc<UpdateLog>,
-    last_version: u64,
+    updates: Updates,
     round: Option<Round>,
     /// How long a round takes.
     round_time: Duration,
@@ -53,8 +50,8 @@ fn count_enqueue(stats: &WorkerStats, result: quiche::Result<()>) {
 
 impl WorkerCore {
     pub fn new(
-        master_queue: Arc<SpscRingBuffer<PixelWrite>>,
-        updates: Arc<UpdateLog>,
+        master_queue: Arc<PaintQueue>,
+        updates: Updates,
         config: &Config,
         stats: Arc<WorkerStats>,
     ) -> Self {
@@ -63,7 +60,6 @@ impl WorkerCore {
             gate: PaintGate::new(config.cooldown_secs),
             transport: TransportState::new(config.max_clients),
             updates,
-            last_version: 0,
             round: None,
             // The rest of the time is a reserve for the next round.
             round_time: Duration::from_millis(config.broadcast_interval_ms) * 4 / 5,
@@ -86,11 +82,10 @@ impl WorkerCore {
         let mut round = match self.round.take() {
             Some(round) => round,
             None => {
-                let updates = self.updates.since(self.last_version);
-                let Some(latest) = updates.last() else {
+                let updates = self.updates.take();
+                if updates.is_empty() {
                     return false;
-                };
-                self.last_version = latest.version;
+                }
                 Round {
                     updates,
                     start: now,
@@ -135,13 +130,13 @@ impl WorkerCore {
                 return end < due;
             }
         }
-        self.finish_round(&round.updates);
+        self.finish_round(round.updates);
         false
     }
 
     /// Everybody has the updates. Now help those who miss older ones.
-    fn finish_round(&mut self, updates: &[Arc<Update>]) {
-        for update in updates {
+    fn finish_round(&mut self, updates: Vec<Arc<Update>>) {
+        for update in &updates {
             // It contains the deltas so far; everything later reaches every
             // connection as well. So a client can always continue from it.
             if let Some(snapshot) = &update.snapshot {
@@ -149,8 +144,9 @@ impl WorkerCore {
                 self.stats.snapshots_sent.add(count);
             }
         }
+        self.updates.keep(updates);
         if !self.transport.awaiting_catch_up.is_empty() {
-            let count = self.transport.catch_up(&self.updates.since(0));
+            let count = self.transport.catch_up(self.updates.recent());
             self.stats.caught_up.add(count);
         }
         // Not everybody's turn yet, or the update with the snapshot is gone.

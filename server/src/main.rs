@@ -1,14 +1,14 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("the server needs Linux; elsewhere only the tests work: cargo test -p server --lib");
 
-use server::canvas::Canvas;
 use server::config::{Config, USAGE};
 use server::const_settings::print_mem_footprint;
-use server::master::{MasterCore, PixelWrite};
+use server::disk::Disk;
+use server::master::MasterCore;
 use server::nic::Filter;
-use server::spsc::SpscRingBuffer;
+use server::paint::PaintQueue;
 use server::stats::{self, WorkerStats};
-use server::updates::UpdateLog;
+use server::updates::Publisher;
 use server::worker::WorkerCore;
 use std::sync::Arc;
 
@@ -97,23 +97,31 @@ fn main() {
 
     let mut worker_stats = Vec::with_capacity(worker_cores.len());
 
-    let updates = Arc::new(UpdateLog::default());
+    let mut publisher = Publisher::new(config.broadcast_interval_ms);
 
     // Initialize Workers
     for &core_id in &worker_cores {
-        let queue = Arc::new(SpscRingBuffer::<PixelWrite>::new());
+        let queue = Arc::new(PaintQueue::new());
         worker_queues.push(queue.clone());
         let stats = Arc::new(WorkerStats::default());
         worker_stats.push((stats.clone(), queue.clone()));
         workers.push((
-            WorkerCore::new(queue, updates.clone(), &config, stats),
+            WorkerCore::new(queue, publisher.subscribe(), &config, stats),
             core_id,
         ));
     }
 
     // Initialize Master
-    let canvas = Canvas::new();
-    let master = MasterCore::new(worker_queues, canvas, updates, config.broadcast_interval_ms);
+    let disk = config.canvas_file.map(|path| {
+        let disk = Disk::open(&path).unwrap_or_else(|e| {
+            eprintln!("Cannot use the canvas file {}: {e}", path.display());
+            std::process::exit(1);
+        });
+        let painted = disk.pixels().iter().filter(|&&color| color != 0).count();
+        println!("Canvas file {}: {painted} painted pixels", path.display());
+        disk
+    });
+    let master = MasterCore::new(worker_queues, disk, publisher, config.broadcast_interval_ms);
 
     // Spawned before the main thread is pinned, so it does not share its core.
     if let Some(dir) = config.stats_dir {

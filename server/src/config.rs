@@ -13,7 +13,8 @@ Usage: server [options]
       --stats-dir DIR      export counters as CSV into DIR
       --cooldown-secs N    paint cooldown, 1-300 (default: 300)
       --broadcast-interval-ms N
-                           time between canvas updates, 10-1000 (default: 100)";
+                           time between canvas updates, 10-1000 (default: 100)
+      --canvas-file PATH   keep the canvas in this file (default: only in memory)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -24,6 +25,7 @@ pub struct Config {
     pub stats_dir: Option<PathBuf>,
     pub cooldown_secs: usize,
     pub broadcast_interval_ms: u64,
+    pub canvas_file: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -35,6 +37,7 @@ impl Default for Config {
             stats_dir: None,
             cooldown_secs: TIMING_WHEEL_TICKS,
             broadcast_interval_ms: BROADCAST_INTERVAL_MS,
+            canvas_file: None,
         }
     }
 }
@@ -58,6 +61,7 @@ impl Config {
                 "--broadcast-interval-ms" => {
                     config.broadcast_interval_ms = number(&flag, &value()?, 10, 1000)? as u64
                 }
+                "--canvas-file" => config.canvas_file = Some(value()?.into()),
                 _ => return Err(format!("unknown option {flag}")),
             }
         }
@@ -84,7 +88,7 @@ mod tests {
     fn parses_options() {
         assert_eq!(parse(""), Ok(Config::default()));
         let config =
-            parse("-i eno1 -w 5 --max-clients 9000 --cooldown-secs 10 --stats-dir /tmp/x --broadcast-interval-ms 250")
+            parse("-i eno1 -w 5 --max-clients 9000 --cooldown-secs 10 --stats-dir /tmp/x --broadcast-interval-ms 250 --canvas-file /data/x")
                 .unwrap();
         assert_eq!(config.interface, "eno1");
         assert_eq!(config.workers, Some(5));
@@ -92,6 +96,7 @@ mod tests {
         assert_eq!(config.cooldown_secs, 10);
         assert_eq!(config.broadcast_interval_ms, 250);
         assert_eq!(config.stats_dir, Some("/tmp/x".into()));
+        assert_eq!(config.canvas_file, Some("/data/x".into()));
     }
 
     #[test]

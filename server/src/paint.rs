@@ -1,10 +1,21 @@
 //! Decides whether a paint request is accepted.
 
-use crate::const_settings::{CANVAS_HEIGHT, CANVAS_WIDTH, MAX_CONNECTIONS_PER_WORKER};
+use crate::const_settings::{
+    CANVAS_HEIGHT, CANVAS_WIDTH, MAX_CONNECTIONS_PER_WORKER, SPSC_CAPACITY,
+};
 use crate::cooldown::CooldownArray;
-use crate::master::PixelWrite;
 use crate::spsc::SpscRingBuffer;
 use crate::timing_wheel::TimingWheel;
+
+#[derive(Clone, Copy)]
+pub struct PixelWrite {
+    pub x: u16,
+    pub y: u16,
+    pub color: u8,
+}
+
+/// Accepted paints, from one worker to the master.
+pub type PaintQueue = SpscRingBuffer<PixelWrite, SPSC_CAPACITY>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -36,12 +47,7 @@ impl PaintGate {
 
     /// Queue `pixel` for the master. Only an accepted paint starts a cooldown.
     #[inline]
-    pub fn paint(
-        &mut self,
-        user_id: u32,
-        pixel: PixelWrite,
-        queue: &SpscRingBuffer<PixelWrite>,
-    ) -> Outcome {
+    pub fn paint(&mut self, user_id: u32, pixel: PixelWrite, queue: &PaintQueue) -> Outcome {
         if self.active.is_on_cooldown(user_id) {
             return Outcome::OnCooldown;
         }
@@ -75,7 +81,6 @@ impl PaintGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::const_settings::SPSC_CAPACITY;
 
     fn pixel(x: usize, y: usize) -> PixelWrite {
         PixelWrite {
@@ -87,7 +92,7 @@ mod tests {
 
     #[test]
     fn accepted_paint_starts_the_cooldown() {
-        let queue = SpscRingBuffer::new();
+        let queue = PaintQueue::new();
         let mut gate = PaintGate::new(10);
         assert_eq!(gate.paint(3, pixel(0, 0), &queue), Outcome::Accepted);
         gate.advance(9);
@@ -99,7 +104,7 @@ mod tests {
 
     #[test]
     fn reused_id_inherits_no_cooldown() {
-        let queue = SpscRingBuffer::new();
+        let queue = PaintQueue::new();
         let mut gate = PaintGate::new(10);
         gate.paint(3, pixel(0, 0), &queue);
         gate.paint(4, pixel(0, 0), &queue);
@@ -116,7 +121,7 @@ mod tests {
 
     #[test]
     fn invalid_paint_costs_nothing() {
-        let queue = SpscRingBuffer::new();
+        let queue = PaintQueue::new();
         let mut gate = PaintGate::new(10);
         for bad in [pixel(CANVAS_WIDTH, 0), pixel(0, CANVAS_HEIGHT)] {
             assert_eq!(gate.paint(3, bad, &queue), Outcome::Invalid);
@@ -128,7 +133,7 @@ mod tests {
 
     #[test]
     fn full_queue_costs_nothing() {
-        let queue = SpscRingBuffer::new();
+        let queue = PaintQueue::new();
         for _ in 0..SPSC_CAPACITY {
             assert!(queue.push(pixel(0, 0)).is_ok());
         }

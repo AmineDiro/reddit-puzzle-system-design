@@ -73,8 +73,8 @@ going out, purple is the master.
   - *Why*: such a queue needs no lock.
 - **One writer.** Only the master changes the 1000 x 1000 canvas.
   - *Why*: no two threads ever write the same pixel.
-- **Updates.** Every 100 ms the master packs the changed pixels, 4 bytes each, into numbered datagrams. All workers send the same bytes.
-  - *Why*: the work is done once, not once per worker or per client.
+- **Updates.** Every 100 ms the master packs the changed pixels, 4 bytes each, into numbered datagrams. It puts a pointer to them into a queue for each worker, and all workers send the same bytes.
+  - *Why*: the work is done once, not once per worker or per client. And no worker waits for another: there is no lock.
 - **Catching up.** A client that sees a gap in the numbers says what it has. The server merges everything since then into one list with the latest color of each pixel. It keeps the last 600 updates, one minute.
   - *Why*: datagrams can get lost, and 1 or 2 KB usually repair that.
 - **Full canvas on demand.** A client gets the whole canvas when it joins, when it misses more than that minute, or when the merged list would be bigger.

@@ -31,6 +31,12 @@ impl Canvas {
         }
     }
 
+    /// Continue with a saved canvas.
+    pub fn load(&mut self, pixels: &[u8]) {
+        self.pixels.copy_from_slice(pixels);
+        self.published.copy_from_slice(pixels);
+    }
+
     #[inline(always)]
     pub fn set_pixel(&mut self, x: usize, y: usize, color: u8) {
         if x >= CANVAS_WIDTH || y >= CANVAS_HEIGHT {

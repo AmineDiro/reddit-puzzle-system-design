@@ -115,9 +115,54 @@ Apple M4 Pro it takes at least 17 million paints per second and stays on time
 with the queues of 200 workers. One million players who paint every 5 minutes
 need 3,300 per second. **The master is not the bottleneck.**
 
+It needs Linux:
+
 ```bash
 cargo run --release -p server --example master_bench -- 100 50000
 ```
+
+## From the master to the workers
+
+The master puts a pointer to each update into one queue per worker. Before, all workers
+took it from one list behind a `Mutex`, all at the same moment. Alone, without a server,
+on an Apple M4 Pro (median of 1,500 updates, the middle one of 3 runs):
+
+| Workers | Mutex: a worker has the update after | Queues |
+|---:|---:|---:|
+| 1 | 0.7 us | 0.3 us |
+| 2 | 5.4 us | 0.3 us |
+| 4 | 14 us | 0.5 us |
+| 8 | 19 us | 1.5 us |
+
+With 192 threads on its 14 cores, the master needs 31 us per update instead of 0.8 us,
+ten times per second. A worker needs 0.3 us instead of 9 us, and no system call: a busy
+`Mutex` calls `futex`. Players do not notice either, an update takes 150 ms to be visible.
+
+## Saving the canvas
+
+`--canvas-file PATH` keeps the canvas in a file. Once per second, if something changed,
+the master hands all 1,000,000 pixels to the disk with one io_uring request and goes on.
+It never waits (`server/src/disk.rs`).
+
+**Why no log, as in a database?** Each pixel is one byte. If a write stops halfway, a
+pixel has its old or its new color, and both are fine. A crash loses the paints of about
+the last second.
+
+On the laptop, 12,000 players 2 to 100 ms away, 2 workers, 2 runs each:
+
+| | In memory only | Saved every second |
+|---|---|---|
+| CPU cores used by the workers | 0.440 and 0.438 | 0.424 and 0.434 |
+| 50% / 99% of paints visible within | 150 / 300 ms | 150 / 300 ms |
+
+- **The master** needs 0.27 ms per save (median). About half of that is comparing the
+  canvas with the last saved one.
+- **System calls of the master:** one `io_uring_enter` per second.
+- **The disk** has the canvas safely after 1.7 ms (99%: 7 ms).
+- **After `kill -9`** the server continued with 1,083 painted pixels of 1,091 accepted paints.
+
+This was a virtual disk with btrfs, not yet a real server. Writing 1 MB per second is at
+most 87 GB per day, which matters for the life of a small SSD.
 
 ## Idea: fewer confirmations
 

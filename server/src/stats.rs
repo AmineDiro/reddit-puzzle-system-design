@@ -6,8 +6,7 @@
 //! per second and appends the cumulative values to CSV files. Rates are derived
 //! offline, which makes a missed sample harmless.
 
-use crate::master::PixelWrite;
-use crate::spsc::SpscRingBuffer;
+use crate::paint::PaintQueue;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -103,7 +102,7 @@ counters! {
 /// Appends counters to `workers.csv` once per second.
 pub fn spawn_exporter(
     dir: &Path,
-    workers: Vec<(Arc<WorkerStats>, Arc<SpscRingBuffer<PixelWrite>>)>,
+    workers: Vec<(Arc<WorkerStats>, Arc<PaintQueue>)>,
 ) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut worker_csv = BufWriter::new(File::create(dir.join("workers.csv"))?);
